@@ -165,17 +165,8 @@ def init():
         )
 
 
-def post_startup():
-    global _ONECTA_MONITOR_THREAD
-    time.sleep(1)
-
-    if HOME_CONNECT_APPLIANCE_SCHEDULING:
-        logging.info(f"HomeConnect Appliance Scheduling module is enabled.")
-    else:
-        logging.info(f"HomeConnect Appliance Scheduling module is disabled.")
-
-    logging.info(f"post_startup() actions executing...")
-
+def _restore_control_state():
+    """Restore operator authority before starting any energy-control worker."""
     # Re-apply state/configuration from previous run or sane defaults
     logging.info(f"post_startup(): Re-storing previous state if available...")
 
@@ -186,7 +177,24 @@ def post_startup():
     restore_and_publish('ai_ess_override_enabled', default=False)
     restore_and_publish('grid_charging_enabled', default=False)
     restore_and_publish('grid_charging_enabled_by_price', default=False)
-    restore_and_publish('ev_charge_requested', default=False)
+    restore_and_publish('ev_charge_requested', default=False,
+                        topic='Tesla/vehicle0/control/charge_requested')
+    restore_and_publish('ev_charge_requested_at', default=0,
+                        topic='Cerbomoticzgx/GlobalState/ev_charge_requested_at')
+    restore_and_publish('vehicle_stop_requested', default=False,
+                        topic='Cerbomoticzgx/GlobalState/vehicle_stop_requested')
+
+
+def post_startup():
+    global _ONECTA_MONITOR_THREAD
+    time.sleep(1)
+
+    if HOME_CONNECT_APPLIANCE_SCHEDULING:
+        logging.info(f"HomeConnect Appliance Scheduling module is enabled.")
+    else:
+        logging.info(f"HomeConnect Appliance Scheduling module is disabled.")
+
+    logging.info(f"post_startup() actions executing...")
 
     # Start the read-only dashboard EARLY (if enabled), BEFORE any network-bound
     # pricing/forecast work, so the web server is available immediately and can
@@ -251,6 +259,8 @@ def main():
         # can infer vehicle state or issue a Tesla command.
         _start_tesla_telemetry_bridge()
 
+        _restore_control_state()
+
         # start sync tasks
         sync_tasks_start()
 
@@ -268,17 +278,15 @@ def main():
             post_startup()
             # The live feed blocks & acts as the parent pid of the service. A
             # transient Tibber transport error must not hard-crash the whole
-            # controller, so retry with exponential backoff instead of a single
-            # retry. Recoverable transport errors are handled inside
-            # live_measurements() (which requests a supervised restart); this loop
-            # is the safety net for anything that still bubbles up.
+            # controller, so retry with exponential backoff. A measurement-silence
+            # watchdog also returns control here; reconnect only the Tibber feed,
+            # leaving ESS/MQTT supervision running.
             backoff = 5.0
             while True:
                 started = time.monotonic()
                 try:
                     asyncio.run(live_measurements())
-                    # A clean return means a handled transport error requested a
-                    # restart; loop to re-establish the feed.
+                    # Re-establish a cleanly ended subscription as well.
                     logging.warning("Tibber: live feed ended; re-establishing in %.0fs...", backoff)
                 except (KeyboardInterrupt, SystemExit):
                     raise

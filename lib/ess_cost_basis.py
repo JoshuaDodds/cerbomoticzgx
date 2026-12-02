@@ -132,6 +132,13 @@ def update_from_slot(*, soc_start, soc_end, capacity_kwh, import_kwh,
     imp = max(0.0, float(import_kwh or 0.0))
     pbuy = max(0.0, float(price_buy or 0.0))
 
+    if dc_delta > _EPS and dc_delta / ceff > imp + max(0.0, float(pv_kwh or 0.0)) + .3:
+        # A SoC correction or stale meter is not free solar. Keep the previous
+        # unit acquisition cost; reconcile quantity without inventing a purchase.
+        new_state = dict(state, energy_kwh=round(max(0.0, se / 100 * cap), 4))
+        save_state(new_state)
+        return new_state
+
     if dc_delta > _EPS:
         # Charging. AC energy needed to store dc_delta of DC energy:
         ac_into_batt = dc_delta / ceff

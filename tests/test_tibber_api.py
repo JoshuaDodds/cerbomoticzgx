@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 import threading
 import types
@@ -258,23 +259,135 @@ def test_tibber_backoff_compatibility_converts_exception_list_and_adds_timeout(
     assert calls[0][3]["max_tries"] == 3
 
 
+def test_query_retry_shim_recovers_from_timeout_without_invalid_except(monkeypatch, tmp_path):
+    import asyncio
+    import backoff
+
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    query = types.ModuleType('tibber.networking.query_executor')
+    query.backoff = backoff
+    monkeypatch.setitem(sys.modules, query.__name__, query)
+    assert module._install_tibber_query_compatibility()
+    installed = query.backoff
+    assert module._install_tibber_query_compatibility()
+    assert query.backoff is installed
+    calls = []
+
+    @query.backoff.on_exception(backoff.constant, [ValueError], interval=0, max_tries=2)
+    async def request():
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError('temporary price-query timeout')
+        return 'prices'
+
+    assert asyncio.run(request()) == 'prices'
+    assert len(calls) == 2
+
+
 def test_live_measurements_uses_persistent_reconnects(monkeypatch, tmp_path):
     module, _cache_path = _load_tibber_api(monkeypatch, tmp_path)
     calls = []
 
     class FakeHome:
-        def event(self, _name):
-            return lambda callback: callback
+        tibber_client = types.SimpleNamespace(user_agent=None)
+        _callbacks = {'live_measurement': []}
 
-        def start_live_feed(self, **kwargs):
+        def event(self, _name):
+            def register(callback):
+                self._callbacks['live_measurement'].append(callback)
+                return callback
+            return register
+
+        async def start_websocket_loop(self, **kwargs):
             calls.append(kwargs)
+
+        async def close_websocket_connection(self):
+            pass
 
     monkeypatch.setattr(
         module, "_install_tibber_backoff_compatibility", lambda _home: True
     )
 
-    module.live_measurements(FakeHome())
+    import asyncio
+    home = FakeHome()
+    asyncio.run(module.live_measurements(home))
+    assert home._callbacks['live_measurement'] == []
 
     assert len(calls) == 1
     assert calls[0]["retries"] is None
     assert calls[0]["retry_interval"] == 10
+
+
+def test_live_feed_discards_old_provider_samples_before_publishing(monkeypatch, tmp_path):
+    import asyncio
+    from datetime import datetime, timezone, timedelta
+
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    sent = []
+    payloads = {}
+    def record_publish(topic, **kwargs):
+        sent.append(topic)
+        payloads[topic] = json.loads(kwargs['payload'])['value']
+    monkeypatch.setattr(module.client, 'publish', record_publish)
+    monkeypatch.setattr(module, 'domoticz_update', lambda *args: None)
+
+    class Home:
+        tibber_client = types.SimpleNamespace(user_agent=None)
+        _callbacks = {'live_measurement': []}
+
+        def event(self, name):
+            def register(callback):
+                self._callbacks[name].append(callback)
+                return callback
+            return register
+
+        async def start_websocket_loop(self, **kwargs):
+            callback = self._callbacks['live_measurement'][0]
+            await callback(types.SimpleNamespace(timestamp=(datetime.now(timezone.utc)-timedelta(hours=8)).isoformat()))
+            assert sent == []
+            sample = types.SimpleNamespace(
+                timestamp=(datetime.now(timezone.utc)+timedelta(seconds=3)).isoformat(), accumulated_consumption=50,
+                accumulated_cost=18, accumulated_production=0, accumulated_reward=0,
+                currency='EUR', power_factor=1, average_power=1000, max_power=1000,
+                max_power_production=0)
+            await callback(sample)
+            await callback(sample)  # duplicate timestamps must not count as progress
+            far_future = types.SimpleNamespace(timestamp=(datetime.now(timezone.utc)+timedelta(minutes=5)).isoformat())
+            await callback(far_future)
+
+        async def close_websocket_connection(self):
+            pass
+
+    home = Home()
+    asyncio.run(module.live_measurements(home))
+    assert len(sent) == 9
+    assert sent[-1].endswith('last_update')
+    display = payloads['Tibber/home/energy/day/last_update']
+    assert len(display) == 19
+    datetime.strptime(display, '%Y-%m-%d %H:%M:%S')
+    source = payloads['Tibber/home/energy/day/last_update_source']
+    assert datetime.fromisoformat(source).tzinfo is not None
+    assert home._callbacks['live_measurement'] == []
+
+
+def test_close_compatibility_uses_client_api_and_is_idempotent(monkeypatch, tmp_path):
+    import asyncio
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    closed = []
+
+    class Client:
+        async def close_async(self):
+            closed.append(True)
+
+    class Home:
+        _websocket_client = Client()
+
+        async def close_websocket_connection(self):
+            raise AttributeError("WebsocketsTransport has no attribute websocket")
+
+    home = Home()
+    module._install_tibber_close_compatibility(home)
+    asyncio.run(home.close_websocket_connection())
+    asyncio.run(home.close_websocket_connection())
+    assert closed == [True]
+    assert home._websocket_client is None

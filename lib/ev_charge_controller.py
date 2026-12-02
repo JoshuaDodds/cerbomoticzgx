@@ -332,6 +332,7 @@ class EvCharger:
             if (
                 not self._telemetry_bridge_hydrated()
                 and not safety_action
+                and not self._charge_obligation_pending()
                 and not refresh_requested
             ):
                 self._report_manual_charge_decision(telemetry_wait=True)
@@ -357,7 +358,8 @@ class EvCharger:
             # Engage if something wants a charge OR the user just switched intent off (so we can
             # stop the car) OR a refresh was requested. Otherwise stay dormant and make zero
             # Tesla API calls.
-            if not (self._local_engagement_signal() or self._intent_off_edge or refresh_requested):
+            if not (self._local_engagement_signal() or self._intent_off_edge or refresh_requested
+                    or self._charge_obligation_pending()):
                 self._report_manual_charge_decision()
                 self._log_status("dormant", self._dormant_reason())
                 self._reschedule(30.0)
@@ -365,12 +367,28 @@ class EvCharger:
 
             self.dynamic_load_reservation_adjustment()
 
+            # Charger power is a local prerequisite for waking/starting the car.
+            # Do not put it behind Fleet freshness: a disabled EVCS can leave
+            # the sleeping car unavailable throughout an otherwise valid block.
+            charge_due = self._charge_recovery_due()
+            if charge_due and self._vehicle_commandable():
+                self._ensure_evcs_enabled()
+
             # Status refreshes do not pre-wake for start/stop commands. Command
             # delivery now gets a free command-first attempt, a passive retry,
             # and only then an explicit wake. Manual Refresh remains the one
             # deliberate read/wake operation.
             surplus = self._surplus_available()
             force = wake = False
+            telemetry_unavailable = (not self._telemetry_bridge_hydrated()
+                or (self._telemetry_on() and str(self.global_state.get(
+                    "tesla_telemetry_connection_status") or "").upper() == "DISCONNECTED"))
+            if (telemetry_unavailable
+                    and charge_due
+                    and time.time() - getattr(self, "_last_bridge_fallback_ts", 0) >= 300):
+                force = wake = True
+                self._last_bridge_fallback_ts = time.time()
+                logging.warning("EvCharger: telemetry unavailable during charge obligation; attempting bounded Fleet recovery.")
             immediate_check = (
                 (intent_on_edge and self._manual_grid_override_on())
                 or self._fresh_stop_request
@@ -378,7 +396,7 @@ class EvCharger:
             )
             if immediate_check:
                 force = True
-                wake = refresh_requested
+                wake = wake or refresh_requested
                 if intent_on_edge:
                     logging.info("EvCharger: EV-charge request toggled on — checking vehicle now.")
                 elif refresh_requested:
@@ -395,11 +413,12 @@ class EvCharger:
             )
             if (
                 not immediate_check
+                and not telemetry_unavailable
                 and discovery_needed
                 and self._should_discovery_wake()
             ):
                 force = True
-                wake = not self._telemetry_on()
+                wake = wake or not self._telemetry_on()
                 self._last_discovery_wake_ts = time.time()
                 why = (
                     "manual EV grid override on"
@@ -414,6 +433,13 @@ class EvCharger:
                 logging.info(f"EvCharger: {why} — {what}.")
 
             self.tesla.update_vehicle_status(force=force, allow_wake=wake)
+            if (telemetry_unavailable and self._charge_obligation_pending()
+                    and not safety_action
+                    and time.time() - _num(getattr(self.tesla, "last_update_ts", 0), 0) > 300):
+                self._report_manual_charge_decision(telemetry_wait=True)
+                self._log_status("waiting", "Charge obligation waiting for fresh vehicle state after Fleet recovery attempt.")
+                self._reschedule(30.0)
+                return
 
             # After a discovery wake that found the car not here to charge, back off further
             # wakes (not on the intent-off path — that just needs to stop the car).
@@ -575,6 +601,52 @@ class EvCharger:
     # --- charge decision helpers (all read-only / free) --------------------
     def _telemetry_on(self) -> bool:
         return is_truthy(retrieve_setting("TESLA_TELEMETRY_ENABLED"), False)
+
+    def _charge_obligation_pending(self):
+        """Allow bounded recovery for explicit or scheduled charge obligations."""
+        if self._manual_grid_override_on():
+            return True
+        if not self._smart_apply():
+            return False
+        job = getattr(self, "_smart_job", None) or {}
+        return str(job.get("status", "")).lower() == "active"
+
+    def _charge_recovery_due(self):
+        """Spend wake budget only for charging authorized now, never a future job.
+
+        This also gates local EVCS preparation independently of Fleet freshness.
+        Stop, plan lifecycle, block suppression and apply mode remain authoritative.
+        """
+        if self._intent_off_edge or self._manual_stop_requested():
+            return False
+        if self._manual_grid_override_on():
+            return True
+        if not self._smart_apply():
+            return False
+        smart = self._smart_plan_context()
+        return self._authorized_charge_mode(smart) in {"smart", "smart_solar"}
+
+    def _ensure_evcs_enabled(self):
+        """Reassert charger power authorization, rate limited and non-retained.
+
+        Tesla still owns vehicle current/limit/start commands. The EVCS must
+        supply power in Manual mode rather than apply a competing PV schedule.
+        Observed state remains independent of requested state.
+        """
+        from lib.constants import systemId0
+        if not systemId0:
+            return
+        now = time.time()
+        if now - getattr(self, "_last_evcs_enable_ts", 0) < 60:
+            return
+        if (_num(self.global_state.get("evcs_start_stop"), -1) == 1
+                and _num(self.global_state.get("evcs_mode"), -1) == 0):
+            return
+        for path, value in (("Mode", 0), ("StartStop", 1)):
+            publish_message(f"W/{systemId0}/evcharger/40/{path}",
+                            payload=json.dumps({"value": value}), qos=1, retain=False)
+        self._last_evcs_enable_ts = now
+        logging.info("EvCharger: requested EVCS Manual mode and charging enabled for authorized charge.")
 
     def _telemetry_bridge_hydrated(self) -> bool:
         """Whether pushed source state is safe to use for ordinary commands.
@@ -1710,6 +1782,8 @@ class EvCharger:
 
         authorized_mode = self._authorized_charge_mode(smart)
         self._last_authorized_mode = authorized_mode
+        if authorized_mode is not None:
+            self._ensure_evcs_enabled()
         charging_now = self._charging_now()
         controller_session = bool(
             self._charge_mode == "surplus"
@@ -2653,8 +2727,14 @@ class EvCharger:
                 or ""),
         )
         if getattr(self, "_smart_run_now_grid_release_key", None) != release_key:
+            durable = getattr(self, "_smart_job", None) or {}
+            ownership = (
+                durable if str(durable.get("id") or "") == str(smart.get("job_id") or "")
+                else job
+            )
             grid_assist_owned = is_truthy(
-                job.get("run_now_grid_assist_owned"), True)
+                ownership.get("run_now_grid_assist_owned",
+                              job.get("run_now_grid_assist_owned")), True)
             if grid_assist_owned:
                 try:
                     from lib.victron_integration import ac_power_setpoint

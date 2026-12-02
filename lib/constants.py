@@ -61,6 +61,7 @@ Topics = dict({
             "tibber_total":                     f"N/{systemId0}/Tibber/home/energy/day/euro_day_total",  # workaround to update dz
             "tibber_day_total":                 f"Tibber/home/energy/day/reward",
             "tibber_last_update":               f"Tibber/home/energy/day/last_update",
+            "tibber_last_update_source":        "Tibber/home/energy/day/last_update_source",
             "tibber_price_now":                 f"Tibber/home/price_info/now/total",
             "tibber_cost_highest_today":        f"Tibber/home/price_info/today/highest/0/cost",
             "tibber_cost_highest_today_hr":     f"Tibber/home/price_info/today/highest/0/hour",
@@ -76,6 +77,8 @@ Topics = dict({
             # Victron EVCS live power (instance 40). ABB meter instance 42 remains
             # authoritative for historical energy and measured phase currents.
             "tesla_power":                  f"N/{systemId0}/evcharger/40/Ac/Power",
+            "evcs_start_stop":              f"N/{systemId0}/evcharger/40/StartStop",
+            "evcs_mode":                    f"N/{systemId0}/evcharger/40/Mode",
             "tesla_abb_power":              f"N/{systemId0}/acload/42/Ac/Power",
             # Lifetime cumulative EV-charge energy (kWh) from the ABB B23/B24 meter.
             # Diffed per-slot at settlement into ev_charge_kwh (the true, restart-safe

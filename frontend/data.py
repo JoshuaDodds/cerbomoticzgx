@@ -655,9 +655,30 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
         except (TypeError, ValueError):
             return None
 
-    for rec in records:
-        if rec.get("kind") != "settlement":
+    from lib.settlement_quality import interval_issue
+    recovering = False
+    for source_record in sorted(records, key=lambda r: r.get('slot_start') or r.get('ts') or ''):
+        if source_record.get("kind") != "settlement":
             continue
+        rec = dict(source_record)
+        issue = rec.get('quality_issue') or interval_issue(rec)
+        if 'grid_meter_quality' not in rec:
+            # Old histories did not record freshness. Following an observed gap,
+            # unchanged counters cannot prove zero use until updates resume.
+            changed = any((_f(rec.get(k)) or 0) > 0 for k in
+                          ('actual_import_kwh', 'actual_export_kwh'))
+            if recovering and not changed:
+                issue = issue or 'Counters unchanged after a measurement gap; energy is unknown'
+            if recovering and changed:
+                recovering = False
+            if rec.get('incomplete'):
+                recovering = True
+        if issue:
+            rec['incomplete'] = True
+            for key in ('actual_import_kwh', 'actual_export_kwh', 'actual_cost',
+                        'actual_reward', 'actual_net_eur', 'actual_load_kwh',
+                        'actual_pv_kwh', 'ev_charge_kwh', 'soc_start', 'soc_end'):
+                rec[key] = None
         start = _parse_time(rec.get("slot_start"))
         if start is None or start.date() != day:
             continue
@@ -789,6 +810,12 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
                 observed_until = end.isoformat()
                 timing_quality = "settlement_interval"
 
+        if issue:
+            actual_action = 'UNKNOWN'
+            reason = issue
+            reason_code = 'MEASUREMENT_GAP'
+            grid = load_val = ev_kwh = ev_avg_kw = None
+            ev_attribution = {}
         slots.append({
             "time": start.isoformat(),
             "settled": True,
@@ -999,6 +1026,13 @@ def group_by_hour(schedule: list) -> list:
             "soc_end": h["slots"][-1].get("soc_end"),
             "slots": h["slots"],
         })
+    for hour in result:
+        if any(slot.get('incomplete') for slot in hour['slots']):
+            hour['incomplete'] = True
+            hour['label'] += ' · incomplete measurements'
+            for key in ('import_kwh', 'export_kwh', 'grid_kwh', 'production_kwh',
+                        'consumption_kwh', 'net_kwh', 'net_cost', 'soc_start', 'soc_end'):
+                hour[key] = None
     return result
 
 
@@ -1044,6 +1078,14 @@ def day_summary(
         days[d]["export_rev"] += f_exp_rev
 
     today = (as_of.date() if as_of is not None else datetime.now().date()).isoformat()
+    forecast_days = set(days)
+    if today_actuals and today not in days:
+        # Meter totals remain valid when the optimizer cannot publish a plan.
+        days[today] = {"date": today,
+                       "label": datetime.fromisoformat(today).strftime("%a %d %b"),
+                       "import_kwh": 0.0, "import_cost": 0.0,
+                       "export_kwh": 0.0, "export_rev": 0.0}
+        order.insert(0, today)
     rows = []
     _keys = ("import_kwh", "import_cost", "export_kwh", "export_rev")
     for d in order:
@@ -1064,6 +1106,7 @@ def day_summary(
                 combined[k] = round(combined[k] + actual.get(k, 0.0), 3)
         rows.append({
             "date": d, "label": row["label"], "is_today": d == today,
+            "forecast_available": d in forecast_days,
             "forecast": forecast, "actual": actual, "combined": combined,
             # Running net = all projected + settled grid flows (import cost − export
             # revenue). IDLE self-consumption / PV-surplus is now included so the
