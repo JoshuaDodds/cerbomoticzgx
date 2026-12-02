@@ -1,11 +1,12 @@
 # Future iteration: dynamic EV charging load balancing
 
-Status: implementation proposal, recorded 16 November 2026. No live load-balancing
-control is introduced by this document.
+Status: design review, updated 2 December 2026. This draft contains the proposed
+implementation and acceptance criteria only. No live load-balancing control or
+device writes are introduced. Installation/deployment answers are recorded below;
+awaiting design review before implementation.
 
-Suggested implementation branch: `feature/evcs-dynamic-load-balancing`, based on
-the tested/merged EVCS recovery work. Keep this separate from
-`fix/energy-control-reliability` while the current charging fixes are tested.
+Implementation branch: `feature/evcs-dynamic-load-balancing`, based on `staging`
+after merging EVCS/ESS recovery PR #53. Target the feature draft PR at `staging`.
 
 Reminder prompt: “Implement docs/EVCS_DYNAMIC_LOAD_BALANCING_PLAN.md on its own
 branch, starting with observational validation and replay.”
@@ -106,10 +107,10 @@ choosing final freshness thresholds.
   charge. Resume only after all phases have sustained adequate headroom.
 - Reduce promptly on overload or falling headroom; increase gradually after a
   stable dwell period. Commission the margin, deadband, decrease response and
-  increase ramp from measured latency/load steps. Initial shadow examples may
+  increase ramp from measured latency/load steps. Initial offline replay cases may
   use a 2–3 A reserve margin, 1 A steps and a 10–30 second increase dwell; these
   are test parameters, not established safe installation settings.
-- Model states explicitly: disabled/shadow, authorized, limited, paused for
+- Model states explicitly: disabled, authorized, limited, paused for
   capacity, stale telemetry, command unconfirmed, grid unavailable, fault.
   Stale/missing/incoherent data must prevent increases and cause a bounded
   conservative reduction or pause. Never silently revert to full rate.
@@ -132,7 +133,7 @@ Show desired current, allowed current, measured EV current, phase headroom,
 limiting phase, sample ages, pause reason and recovery state. Log state changes
 and bounded reminders; add timestamped history sufficient to reconstruct trips
 without logging credentials or vehicle location. Expose only a few validated
-operator settings: enabled/shadow mode, service limit, safety margin and EV cap;
+operator settings: enabled, service limit, safety margin and EV cap;
 keep control tuning internal until evidence requires operator adjustment.
 
 ## Implementation and validation sequence
@@ -145,7 +146,7 @@ keep control tuning internal until evidence requires operator adjustment.
    retained data; partial phase loss; negative/export current; PV/battery drop;
    EV ramp lag; 6 A pause/resume; manual Stop priority; restart and watchdog;
    conflicts between scheduled charging, EVCS enable and protective pause.
-3. Replay measured scenarios in shadow mode, checking each phase against its
+3. Replay measured scenarios offline, checking each phase against its
    commissioned limit and realistic response delay. Compare maximum overshoot,
    time over limit, delivery energy and predicted deadline completion.
 4. Add actuator integration tests with mocked MQTT; verify bounded writes, no
@@ -155,9 +156,10 @@ keep control tuning internal until evidence requires operator adjustment.
 5. Commission under supervision with a deliberately conservative cap, controlled
    household loads and a local emergency stop. Confirm physical current reduces
    and resumes before overnight trials. Validate the independent watchdog.
-6. Enable by explicit deployment only after replay and supervised checks. Roll
-   back to the static 16 A cap plus hardware protection if validation fails; do
-   not disable overload protection or reset installer maxima.
+6. Enable by explicit deployment only after replay and supervised checks. Pause
+   charging if validation fails and safe headroom cannot be established; a static
+   16 A EV cap does not protect the shared 25 A supply by itself. Do not disable
+   overload protection or reset installer maxima.
 
 Acceptance: one control owner; no stale-data increases; bounded response and
 writes; preserved manual/smart intent through protective pauses; delivered-energy
@@ -168,3 +170,119 @@ phase currents before claiming improved safety or overnight reliability.
 Reference for EVCS controls and overload behavior:
 https://github.com/victronenergy/venus/wiki/dbus#evcharger
 https://www.victronenergy.com/media/pg/EV_Charging_Station/en/setup,-configuration---operation.html
+
+## December design review: implementation order
+
+1. **Verify measurement placement and timing.** Confirm whether EVCS is on
+   AC-out or grid-side, the meter covering the main fuses, EV branch protection,
+   and phase alignment. Observe grid/house/ABB measurements during charging and
+   load steps. Validate current sign, RMS/active-current semantics and update
+   cadence before selecting freshness and response limits. Total household
+   watts alone cannot protect an individual 25 A phase.
+2. **Implement one pure per-phase capacity calculation.** Subtract the measured
+   EV contribution on each matching phase, reserve the configured margin, and
+   choose the smallest available phase allowance. Combine limits from all
+   commissioned protected feeders. Keep EVCS MaxCurrent=16 A as the ceiling;
+   use SetCurrent for dynamic requests. Do not rely on transient battery/PV
+   support to guarantee post-loss fuse headroom. Account for ESS charging too.
+3. **Implement the local event-driven control path.** A dedicated lightweight
+   MQTT subscriber updates a bounded latest-value cache and signals a worker.
+   Keep this path independent of optional Domoticz HTTP forwarding, Fleet wake
+   delays and the 15-minute optimizer. Evaluate reductions on incoming events;
+   use a periodic health tick for silence detection. Increase slowly only after
+   sustained spare capacity. Pause below the supported minimum rather than
+   issuing an invalid low current. Measure total sensor-to-car response latency.
+4. **Integrate charging authority once.** Route every EVCS enable/current command
+   through one actuator coordinator. The charge controller owns user/schedule
+   intent; the balancer owns the safety ceiling and temporary pause. A balancing
+   pause must not clear the job or Grid assist, and `_ensure_evcs_enabled` must
+   not undo it. Explicit Stop always wins. Store intent across restart, require
+   fresh capacity evidence before increases, and do not unconditionally stop a
+   healthy ongoing session merely because the service restarted.
+5. **Verify commands and failure behavior.** Set a safe current before enabling;
+   verify EVCS readback and subsequent ABB current reduction. Bound retries and
+   escalate to pause if the vehicle does not reduce demand. Stale/partial or
+   disconnected telemetry prohibits increases and leads to a protective pause
+   when trustworthy capacity cannot be established. Specify an independent
+   always-on watchdog or verified device-side timeout: a stopped/sleeping process
+   cannot execute its own fallback. Do not raise installer limits.
+6. **Expose useful feedback and correct planning assumptions.** Show each phase's
+   demand/headroom, measured EV draw, requested/allowed current, limiting reason,
+   and measured delivery progress. Feed sustainable delivery into deadline
+   estimates without turning every current fluctuation into an optimizer replan
+   or a Tesla API command. Warn if household demand alone exceeds a protected
+   limit; pausing the EV cannot cure that condition.
+7. **Validate, then commission.** Use synthetic tests plus offline replay, real
+   controller integration tests, the full CI-compatible suite and dashboard
+   checks. Test imbalance, phase mapping, PV/ESS loss, sensor skew, missing phases,
+   lost acknowledgements, MQTT disconnect, process death, restart, manual Stop
+   and pause/resume ownership. Under supervision, measure current response before
+   unattended use. This feature is intended to actively regulate when enabled;
+   no unattended runtime shadow mode is planned.
+
+### Confirmed installation and proposed failure protection
+
+On 2 December the operator confirmed EVCS is behind Victron AC-out, with
+25 A-per-phase protection and separate EV/house load measurements mapped in
+`lib/constants.py`. The requested operating target is 24 A per phase for total
+house AC load including EVCS. Apply both grid-input and AC-out constraints; do
+not substitute one for the other. Verify meter coverage and phase alignment
+during implementation. Keep the existing 16 A EVCS installer maximum.
+
+Treat 24 A as a proposed ceiling, not permission to sustain 26–27 A because brief
+excursions previously succeeded. A 1 A margin cannot absorb every oven/HVAC step
+during measurement and vehicle response delay. Commission conservatively and
+increase the reserve if measured response requires it; do not assume a fuse trip
+curve from its nominal rating.
+
+Production runs as an always-on service in the local Kubernetes cluster; the
+laptop is for testing. Kubernetes restart alone cannot change an EVCS setpoint
+while the controller is unavailable. Proposed independent protection: a small
+GX watchdog or verified equivalent device-side timeout, with a non-retained
+heartbeat lease renewed only after a healthy measurement/control cycle. On lease
+expiry, inhibit enable and pause EVCS. An old heartbeat must not restore permit.
+Resume only with fresh measurements, renewed lease and still-valid charging
+intent. Explicit Stop continues to win. Avoid independent competing writers:
+the local actuator gate must enforce watchdog expiry ahead of all controller
+enable requests. Confirm GX deployment support before selecting implementation.
+
+Test controller death, broker/network failure and GX restart. A watchdog using
+the same failed MQTT path may also lose its ability to stop charging; prefer a
+verified local/direct EVCS control path or device-side fail-safe. If neither is
+available, explicitly document the remaining failure mode and do not claim
+unattended fail-safe protection. Hardware protection remains necessary.
+
+### Read-only bus observation on 2 December
+
+A 20-second subscription observed `system/0/Ac/Grid/L{1,2,3}/Current`, system
+ActiveIn and Consumption phase currents, ABB instance 42 phase currents, and
+EVCS instance 40 state/limits. EVCS reported MaxCurrent=16 A, MinCurrent=6 A,
+SetCurrent=14 A, Mode=0, StartStop=0, Status=0 and zero EV current. No commands
+were published. These are point-in-time observations, not commissioning results.
+
+Grid phase updates varied considerably: 14, 3 and 15 messages respectively;
+ABB and unchanged EVCS values appeared only in the initial burst. A short idle
+capture does not establish a safe freshness timeout or distinguish change-only
+publication from a stalled sensor. A non-retained GX replay is not necessarily a
+new physical sample. Source health/connection evidence and under-load cadence
+must be checked. Meter placement cannot be inferred merely from topic names.
+
+### Public implementation references and boundaries
+
+- [Node-RED: Load sharing for Victron EVCS](https://flows.nodered.org/flow/cff2380089ac5ca49b1e4a11e62a7811)
+  uses the heaviest grid phase, measured EV current, duplicate-write suppression
+  and pause/resume below minimum current. Its fixed limits and restart delay are
+  installation-specific; do not copy them as validated settings for this house.
+- [CerboGxDynamicLoadManagement](https://github.com/michaelradhuber/CerboGxDynamicLoadManagement)
+  separates user intent from temporary pause and demonstrates a reserve band and
+  telemetry fallback. Its independent maximum-phase subtraction, startup writes
+  to MaxCurrent and fixed fallback allowance are not the proposed safety model.
+  We need matched phase evidence, preserved installer caps and a proven fallback
+  when capacity is unknown. Reference material is inspiration, not certification.
+- [Victron EVCS setup manual](https://www.victronenergy.com/media/pg/EV_Charging_Station/en/setup,-configuration---operation.html)
+  documents built-in overload protection, including current reduction and stop
+  behavior. Verify this installation's model, firmware and settings rather than
+  assuming no protection exists. Leave supported hardware protections enabled;
+  this feature adds proactive balancing and observability.
+
+No third-party flow source or raw research capture is copied into the project.
