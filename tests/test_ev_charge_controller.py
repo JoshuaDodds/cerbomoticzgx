@@ -101,6 +101,9 @@ def _charger(monkeypatch, tesla, state=None, **attrs):
     c.surplus_amps = attrs.get("surplus_amps", 6)
     c.surplus_watts = attrs.get("surplus_watts", 0)
     c.charging_amps = attrs.get("charging_amps", 0)
+    for phase in (1, 2, 3):
+        setattr(c, f"l{phase}_charging_amps", c.charging_amps)
+        c.global_state.setdefault(f"tesla_l{phase}_current_updated_at", time.time())
     # Only exercised by main() (dynamic_load_reservation_adjustment) — most tests call the
     # smaller helpers directly and never touch these, but main() needs them set.
     c.load_reservation = attrs.get("load_reservation", 1000)
@@ -485,7 +488,8 @@ def test_grid_assist_alone_does_not_authorize_external_charge(monkeypatch):
     assert tesla.calls == ["stop"]
 
 
-def test_ev_start_without_grid_assist_cannot_force_charge(monkeypatch):
+def test_ev_start_without_grid_assist_cannot_force_charge(monkeypatch, caplog):
+    caplog.set_level("INFO")
     state = FakeState({
         "grid_charging_enabled": "False",
         "ev_charge_requested": "True",
@@ -497,6 +501,92 @@ def test_ev_start_without_grid_assist_cannot_force_charge(monkeypatch):
 
     assert c._control_charging() is False
     assert tesla.calls == []
+    c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY].split("|", 1)[0] == "waiting_authorization"
+    assert json.loads(
+        '{"value": "' + state[ecc.EV_CHARGE_DECISION_KEY] + '"}'
+    )["value"] == state[ecc.EV_CHARGE_DECISION_KEY]
+    assert "manual Start waiting_authorization" in caplog.text
+    assert "Grid assist is off" in caplog.text
+    first_decision = state[ecc.EV_CHARGE_DECISION_KEY]
+    c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY] == first_decision
+    with monkeypatch.context() as clock_patch:
+        first_ts = float(first_decision.split("|", 1)[1])
+        clock_patch.setattr(ecc.time, "time", lambda: first_ts + 122)
+        c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY] != first_decision
+    assert caplog.text.count("manual Start waiting_authorization") == 1
+
+    state["grid_charging_enabled"] = "True"
+    c._control_charging()
+    c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY].split("|", 1)[0] in {
+        "starting_grid", "charging",
+    }
+
+    state["ev_charge_requested"] = "False"
+    c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY].split("|", 1)[0] == "idle"
+
+
+def test_manual_start_decision_reports_vehicle_and_command_gates(monkeypatch):
+    state = FakeState({
+        "ev_charge_requested": "True",
+        "grid_charging_enabled": "True",
+    })
+    tesla = FakeTesla(is_home=None, is_plugged=True, is_charging=False)
+    c = _charger(monkeypatch, tesla, state=state, charging_amps=0)
+
+    c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY].split("|", 1)[0] == "home_unknown"
+
+    tesla.is_home = True
+    c._grid_current_state_cache = ("command_rejected", 24)
+    c._report_manual_charge_decision()
+    assert state[ecc.EV_CHARGE_DECISION_KEY].split("|", 1)[0] == "grid_command_rejected"
+
+
+def test_main_retires_old_idle_start_when_grid_assist_is_off(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    _smart_settings(monkeypatch, EV_SMART_CHARGE_ENABLED="False")
+    state = FakeState({
+        "ev_charge_requested": "True",
+        "grid_charging_enabled": "False",
+    })
+    tesla = FakeTesla(is_charging=False)
+    c = _charger(monkeypatch, tesla, state=state, surplus_amps=0,
+                 charging_amps=0, sun=False)
+    monkeypatch.setattr(c, "_refresh_smart_plan", lambda: None)
+    monkeypatch.setattr(c, "_reschedule", lambda _seconds: None)
+
+    c.main()
+
+    assert state["ev_charge_requested"] is False
+    assert state["ev_charge_requested_at"] == 0
+    assert state[ecc.EV_CHARGE_DECISION_KEY].startswith("idle|")
+    assert "cleared idle manual Start intent because Grid assist is off" in caplog.text
+    assert c._last_status_state == "dormant"
+    assert tesla.calls == []
+
+
+@pytest.mark.parametrize("requested_at", [None, 1.0, time.time() - 3600])
+@pytest.mark.parametrize("power", [None, 0.0])
+@pytest.mark.parametrize("charging", [False, True])
+def test_manual_grid_authorization_survives_age_and_idle_delivery(monkeypatch, requested_at, power, charging):
+    state = FakeState({
+        "ev_charge_requested": True, "grid_charging_enabled": True,
+        "ev_charge_requested_at": requested_at,
+        "tesla_power": power, "tesla_power_updated_at": time.time(),
+    })
+    tesla = FakeTesla(is_charging=charging)
+    c = _charger(monkeypatch, tesla, state=state, charging_amps=0)
+    c._clear_unactionable_manual_start()
+    assert state["ev_charge_requested"] is True
+    assert state["ev_charge_requested_at"] == requested_at
+    c._control_charging()
+    assert "stop" not in tesla.calls
+    assert state["ev_charge_requested"] is True
 
 
 def test_disabling_grid_assist_stops_manual_ev_override(monkeypatch):
@@ -674,6 +764,7 @@ def test_accepted_stop_waits_for_local_meter_and_does_not_send_duplicate(
 
     # The next real ABB zero confirms the accepted stop without another API call.
     c.charging_amps = 0
+    c.l1_charging_amps = c.l2_charging_amps = c.l3_charging_amps = 0
     tesla.is_charging = False
     assert c._stop_charge("stop once", force=True) is True
     assert tesla.calls.count("stop") == 1
@@ -692,6 +783,7 @@ def test_real_meter_restart_breaks_accepted_stop_idempotency_guard(monkeypatch):
 
     assert c._stop_charge("stop once", force=True) is True
     c.charging_amps = 0
+    c.l1_charging_amps = c.l2_charging_amps = c.l3_charging_amps = 0
     tesla.is_charging = False
     assert c._stop_charge("observe stop", force=True) is True
 
@@ -777,6 +869,7 @@ def test_confirmed_idle_stop_does_not_reopen_after_grace(monkeypatch):
     assert tesla.calls.count("stop") == 1
 
     c.charging_amps = 0
+    c.l1_charging_amps = c.l2_charging_amps = c.l3_charging_amps = 0
     state["tesla_power"] = 4
     state["tesla_power_updated_at"] = time.time()
     tesla.is_charging = True  # deliberately stale/change-driven
@@ -1147,6 +1240,7 @@ def test_manual_stop_suppresses_owned_between_block_solar(monkeypatch, tmp_path)
 
     c._intent_off_edge = False
     c.charging_amps = 0
+    c.l1_charging_amps = c.l2_charging_amps = c.l3_charging_amps = 0
     tesla.is_charging = False
     tesla.calls.clear()
     c._last_command_ts = 0
@@ -2510,6 +2604,7 @@ def test_tesla_app_stop_is_reversed_inside_authorized_smart_block(
     # A Tesla-app stop does not outrank the active controller block.
     tesla.is_charging = False
     c.charging_amps = 0
+    c.l1_charging_amps = c.l2_charging_amps = c.l3_charging_amps = 0
     c._last_command_ts = 0
     assert c._control_charging(now=now + timedelta(minutes=1)) is True
     assert "start" in tesla.calls
@@ -4040,3 +4135,144 @@ def test_pv_surplus_reminder_requires_fresh_continuous_45_minute_forecast(
     c._maybe_send_pv_surplus_reminder(now=now)
 
     assert notifications == []
+
+
+def test_authorized_charge_enables_evcs_and_rate_limits_retries(monkeypatch):
+    import lib.constants as constants
+    monkeypatch.setattr(constants, 'systemId0', 'test-portal')
+    state = FakeState(ev_charge_requested=True, grid_charging_enabled=True,
+                      evcs_start_stop=0, evcs_mode=1)
+    c = _charger(monkeypatch, FakeTesla(), state=state)
+    calls = []
+    monkeypatch.setattr(ecc, 'publish_message', lambda topic, **kw: calls.append((topic, kw)))
+    c._ensure_evcs_enabled()
+    c._ensure_evcs_enabled()
+    assert len(calls) == 2
+    assert calls[0][0] == 'W/test-portal/evcharger/40/Mode'
+    assert json.loads(calls[0][1]['payload']) == {'value': 0}
+    assert json.loads(calls[1][1]['payload']) == {'value': 1}
+    assert all(not kwargs['retain'] for _, kwargs in calls)
+    state['evcs_start_stop'] = 1
+    state['evcs_mode'] = 0
+    c._last_evcs_enable_ts = 0
+    c._ensure_evcs_enabled()
+    assert len(calls) == 2
+
+
+def test_manual_charge_obligation_recovers_disconnected_bridge(monkeypatch):
+    _smart_settings(monkeypatch, EV_SMART_CHARGE_ENABLED='False')
+    state = FakeState(ev_charge_requested=True, grid_charging_enabled=True,
+                      tesla_telemetry_bridge_status='DISCONNECTED')
+    tesla = FakeTesla()
+    c = _charger(monkeypatch, tesla, state=state, charging_amps=0)
+    monkeypatch.setattr(c, '_refresh_smart_plan', lambda: None)
+    monkeypatch.setattr(c, '_reschedule', lambda seconds: None)
+    monkeypatch.setattr(c, 'dynamic_load_reservation_adjustment', lambda: None)
+    monkeypatch.setattr(c, '_control_charging', lambda: True)
+    c.main()
+    assert ('update_vehicle_status', True, True) in tesla.calls
+    assert c._last_status_state != 'waiting'
+    tesla.calls.clear()
+    c.main()
+    assert ('update_vehicle_status', True, True) not in tesla.calls
+
+
+def test_active_scheduled_job_can_recover_bridge_without_manual_intent(monkeypatch):
+    _smart_settings(monkeypatch)
+    c = _charger(monkeypatch, FakeTesla(), state=FakeState())
+    c._smart_job = {'status': 'active'}
+    assert c._charge_obligation_pending() is True
+    c._smart_job = {'status': 'completed'}
+    assert c._charge_obligation_pending() is False
+
+
+@pytest.mark.parametrize('case,enable', [
+    ('active', True), ('future', False), ('paused', False),
+    ('stale', False), ('suppressed', False), ('observe_only', False),
+    ('stop', False), ('away', False), ('unplugged', False),
+])
+def test_evcs_preparation_before_fleet_recovery_respects_authority(monkeypatch, case, enable):
+    """A sleeping car must not prevent local power being enabled in its block."""
+    _smart_settings(monkeypatch, EV_SMART_CHARGE_APPLY=(
+        'False' if case == 'observe_only' else 'True'))
+    now = datetime.now(timezone.utc)
+    state = FakeState(tesla_telemetry_bridge_status='SYNCHRONIZED',
+                      tesla_telemetry_connection_status='DISCONNECTED',
+                      evcs_start_stop=0, evcs_mode=0)
+    tesla = FakeTesla(last_update_ts=0, is_home=case != 'away',
+                      is_plugged=case != 'unplugged')
+    c = _charger(monkeypatch, tesla, state=state, surplus_amps=0)
+    c._smart_job = {'status': 'active'}
+    c._smart_plan = _smart_plan(
+        now, active=case != 'future',
+        job_status='paused' if case == 'paused' else 'active',
+        generated_at=now - timedelta(hours=2) if case == 'stale' else now)
+    if case == 'stop':
+        state[ecc.MANUAL_STOP_REQUEST_KEY] = True
+    if case == 'suppressed':
+        monkeypatch.setattr(c, '_smart_block_is_suppressed', lambda smart: True)
+    monkeypatch.setattr(c, '_refresh_smart_plan', lambda: None)
+    monkeypatch.setattr(c, '_reschedule', lambda seconds: None)
+    monkeypatch.setattr(c, 'dynamic_load_reservation_adjustment', lambda: None)
+    monkeypatch.setattr(c, '_control_charging', lambda: False)
+    events = []
+    monkeypatch.setattr(c, '_ensure_evcs_enabled', lambda: events.append('enable'))
+    def refresh(force=False, allow_wake=False):
+        events.append(('refresh', force, allow_wake))
+        # Simulate exhausted wake budget / unavailable vehicle: no fresh data.
+    monkeypatch.setattr(tesla, 'update_vehicle_status', refresh)
+    c.main()
+    assert ('enable' in events) == enable
+    if enable:
+        assert events[0] == 'enable'
+        assert ('refresh', True, True) in events
+        assert c._last_status_state == 'waiting'
+    if case == 'future':
+        assert ('refresh', True, True) not in events
+        # Advancing into a valid block must still allow recovery: waiting did
+        # not consume the five-minute retry timer or the daily wake allowance.
+        assert not getattr(c, '_last_bridge_fallback_ts', 0)
+        c._smart_plan = _smart_plan(now)
+        events.clear()
+        c.main()
+        assert events[0] == 'enable'
+        assert ('refresh', True, True) in events
+
+
+@pytest.mark.parametrize('mode', ['manual', 'scheduled', 'run_now'])
+def test_new_controller_adopts_restored_running_charge_without_stop(monkeypatch, mode):
+    """Fresh process-local ownership must not revoke persisted authorization."""
+    _smart_settings(monkeypatch)
+    now = datetime.now(timezone.utc)
+    state = FakeState(grid_charging_enabled=True, ev_charge_requested=mode == 'manual')
+    tesla = FakeTesla(is_charging=True)
+    c = _charger(monkeypatch, tesla, state=state, charging_amps=14, surplus_amps=0)
+    assert c._charge_mode is None and not c._smart_owns_charge
+    if mode != 'manual':
+        c._smart_plan = _smart_plan(now)
+        c._smart_plan['job']['execution_mode'] = mode
+        c._smart_job = dict(c._smart_plan['job'])
+        c._smart_job_loaded = True
+    c._control_charging(now=now)
+    assert 'stop' not in tesla.calls
+    assert 'start' not in tesla.calls
+    assert state['grid_charging_enabled'] is True
+
+
+def test_restart_cleanup_preserves_user_owned_grid_assist(monkeypatch):
+    """An older plan lacking ownership metadata must defer to the durable job."""
+    _smart_settings(monkeypatch)
+    now = datetime.now(timezone.utc)
+    state = FakeState(grid_charging_enabled=True, ai_grid_assist='on',
+                      tesla_charge_current_request=5,
+                      tesla_charge_current_request_updated_at=now.timestamp())
+    c = _charger(monkeypatch, FakeTesla(), state=state, surplus_amps=0)
+    c._smart_job = {'id': 'job-1', 'run_now_grid_assist_owned': False}
+    calls = []
+    victron = importlib.import_module('lib.victron_integration')
+    monkeypatch.setattr(victron, 'ac_power_setpoint', lambda **kw: calls.append(kw))
+    c._run_now_terminal_cleanup({'job_id': 'job-1', 'now': now,
+        'job': {'execution_mode': 'run_now'}, 'plan': {}})
+    assert state['grid_charging_enabled'] is True
+    assert state['ai_grid_assist'] == 'on'
+    assert calls == []

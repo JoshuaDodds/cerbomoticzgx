@@ -1358,6 +1358,7 @@ def plan_charge(
                 model.run_now_requested_at.isoformat()
                 if model.run_now_requested_at is not None else None
             ),
+            "run_now_grid_assist_owned": model.run_now_grid_assist_owned,
         },
         "active": True,
         "active_job": True,
