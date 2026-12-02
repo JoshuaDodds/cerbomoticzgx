@@ -1073,3 +1073,14 @@ def test_tesla_usage_includes_durable_streaming_signals(monkeypatch, tmp_path):
     assert usage["categories"]["command"]["count"] == 5
     assert usage["streaming"]["count"] == 1334
     assert usage["streaming"]["cost"] == round(1334 * tb.STREAMING_SIGNAL_COST_USD, 4)
+
+
+def test_day_summary_keeps_actuals_when_optimizer_has_no_schedule():
+    now = datetime.now().astimezone()
+    summary = data.day_summary([], {'imp_kwh': 59.416, 'imp_cost': 21.827282,
+                                   'exp_kwh': 0, 'exp_rev': 0}, as_of=now)
+    today = summary['days'][0]
+    assert today['is_today']
+    assert today['forecast_available'] is False
+    assert today['actual']['import_kwh'] == 59.416
+    assert today['net'] == 21.827

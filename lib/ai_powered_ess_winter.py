@@ -137,7 +137,15 @@ def _load_uncertainty_model(history_dir, _revision=None):
                         record = json.loads(line)
                         if record.get('kind') != 'settlement' or record.get('incomplete'):
                             continue
-                        predicted = float(record.get('predicted_load_kwh'))
+                        predicted_raw = record.get('predicted_non_ev_load_kwh')
+                        if predicted_raw is None:
+                            # Legacy rows are usable only with an explicit EV
+                            # forecast; unknown EV demand must not hide misses.
+                            ev_prediction = float(record['predicted_ev_charge_kwh'])
+                            if not math.isfinite(ev_prediction) or ev_prediction < 0:
+                                continue
+                            predicted_raw = float(record['predicted_load_kwh']) - ev_prediction
+                        predicted = float(predicted_raw)
                         # Only the EV-excluded, quality-classified base load is
                         # safe training input. Legacy raw actual_load may contain
                         # car charging and would inflate household protection.
@@ -149,9 +157,9 @@ def _load_uncertainty_model(history_dir, _revision=None):
                         if actual_raw is None:
                             continue
                         actual = float(actual_raw)
-                        if predicted < 0 or actual < 0:
+                        if not math.isfinite(predicted) or not math.isfinite(actual) or predicted < 0 or actual < 0:
                             continue
-                    except (TypeError, ValueError, json.JSONDecodeError):
+                    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                         continue
                     misses.append(max(0.0, actual - predicted))
                     predicted_values.append(predicted)
@@ -358,11 +366,17 @@ class OptimizationEngine:
         """
         if not slots:
             return []
-        threshold = _percentile(
-            [slot['buy'] for slot in slots], WINTER_LOW_PRICE_QUANTILE)
+        # A cheap second day must not exclude today's affordable refill.
+        # Select each day's opportunities independently before applying the
+        # hardware window budget, rather than one global 48-hour percentile.
+        daily_prices = {}
+        for slot in slots:
+            daily_prices.setdefault(slot['start'].date(), []).append(slot['buy'])
+        thresholds = {day: _percentile(values, WINTER_LOW_PRICE_QUANTILE)
+                      for day, values in daily_prices.items()}
         low_indices = [
             index for index, slot in enumerate(slots)
-            if slot['buy'] <= threshold + EPS or slot['buy'] < 0
+            if slot['buy'] <= thresholds[slot['start'].date()] + EPS or slot['buy'] < 0
         ]
         if not low_indices:
             low_indices = [min(range(len(slots)), key=lambda i: slots[i]['buy'])]
@@ -379,15 +393,24 @@ class OptimizationEngine:
 
         if len(windows) <= MAX_VICTRON_CHARGE_WINDOWS:
             return windows
-        final = windows[-1]
-        earlier = sorted(
-            windows[:-1],
-            key=lambda window: (
-                min(slots[i]['buy'] for i in range(window[0], window[1] + 1)),
-                window[0],
-            ),
-        )[:MAX_VICTRON_CHARGE_WINDOWS - 1]
-        return sorted(earlier + [final])
+        # Preserve a replenishment opportunity on every visible day before
+        # spending the remaining hardware slots on global price minima.
+        selected = [windows[-1]]
+        rank = lambda window: (min(slots[i]['buy'] for i in range(window[0], window[1]+1)), window[0])
+        for day in daily_prices:
+            candidates = [window for window in windows
+                          if any(slots[i]['start'].date() == day
+                                 for i in range(window[0], window[1]+1))]
+            if candidates:
+                best = min(candidates, key=rank)
+                if best not in selected:
+                    selected.append(best)
+        for window in sorted(windows, key=rank):
+            if len(selected) >= MAX_VICTRON_CHARGE_WINDOWS:
+                break
+            if window not in selected:
+                selected.append(window)
+        return sorted(selected)
 
     def _uncertainty_kwh(self, forecast_kwh):
         return _clamp(

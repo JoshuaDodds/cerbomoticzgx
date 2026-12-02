@@ -417,3 +417,26 @@ reuses `MOSQUITTO_IP` and `VRM_PORTAL_ID`.
   - (9) **CSV export** of plan + history for offline analysis.
   - Advisor **Phase 2/3** — approve-to-apply for bounded tunables (dry-run backtested),
     then model-proposed code changes via PR (human-gated). See root `TODO.md`.
+
+### EVCS power authorization (16 November 2026)
+
+Manual Grid assist + Start and applied smart charging retain Tesla command
+control. When charging is authorized, the backend also requests Victron EVCS
+instance 40 Manual mode and charging enabled, using non-retained numeric MQTT
+writes. This is not a new dashboard control or configuration write surface.
+An active job/manual obligation may attempt budget-guarded Fleet recovery every
+five minutes during telemetry loss; the service still requires fresh vehicle
+state and confirms actual delivery separately through local power observations.
+
+The Fleet budget snapshot exposes effective daily caps plus configured base caps.
+The standard command cap can use unused elapsed-month credit; custom command
+caps and data/wake caps remain fixed. Ordinary requests retain the aggregate
+$2 daily and $9.75 monthly guards. Safety Stop can bypass these guards.
+
+### Telemetry gaps (23 November 2026)
+
+The timeline labels incomplete/stale meter intervals and impossible SoC jumps as
+unknown, including legacy history after an observed service gap. Hour aggregates
+with missing measurements show dashes instead of zero-cost energy. Raw history
+is preserved; cumulative daily totals may recover without reconstructing the
+missing interval allocation. See [the gap repair notes](../docs/TELEMETRY_GAP_FIX_2026-11-23.md).

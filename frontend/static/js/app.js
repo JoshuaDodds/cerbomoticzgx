@@ -416,7 +416,7 @@ function todayForecastedNet(plan) {
   plan = planWithLiveActuals(plan);
   const days = plan && plan.day_summary && plan.day_summary.days;
   const today = days && days.find((d) => d.is_today);
-  return today ? today.net : null;
+  return today && today.forecast_available !== false ? today.net : null;
 }
 
 function liveTodayActuals() {
@@ -582,7 +582,8 @@ function renderMetrics(plan) {
   box.appendChild(card("Current action", chipFor(currentCA(c)), "metric-current-action"));
   box.appendChild(card("Battery SoC", (soc != null ? Number(soc).toFixed(1) : "—") + "<small> %</small>"));
   box.appendChild(card("Price now", "€" + Number(price || 0).toFixed(3) + "<small> /kWh</small>"));
-  if (tNet != null) box.appendChild(card("Today net", netHtml(tNet)));
+  if (tNet != null) box.appendChild(card(days.find((d) => d.is_today)?.forecast_available === false
+    ? "Today so far" : "Today net", netHtml(tNet)));
   box.appendChild(card("Tomorrow", tomorrow ? netHtml(tomorrow.net) : "<span class='muted'>Pending</span>"));
   if (ns) box.appendChild(card("Next SELL", hm24(ns.time) + " <small>€" + Number(ns.price).toFixed(3) + "</small>"));
 }
@@ -728,9 +729,15 @@ function renderDaySummary(plan) {
     head(`Today · ${today.label}`);
     if (today.actual) {
       sub("Actual", today.actual, today.actual.import_cost - today.actual.export_rev);
-      sub("Forecasted", today.forecast, today.forecast.import_cost - today.forecast.export_rev);
+      if (today.forecast_available !== false) {
+        sub("Forecasted", today.forecast, today.forecast.import_cost - today.forecast.export_rev);
+      } else {
+        const warning = el("div", "muted");
+        warning.textContent = "Forecast unavailable — measured totals remain available.";
+        box.appendChild(warning);
+      }
     }
-    dayTotal(today);
+    if (today.forecast_available !== false) dayTotal(today);
   }
 
   // Tomorrow — its own separate total (forecast), or Pending until prices publish.
@@ -1005,7 +1012,7 @@ function makeForecastedLedgerRow(plan) {
 
 function makeSlotRow(s) {
   const sr = el("div", "slot-row" + (s.is_current ? " current" : ""));
-  const g = Number(s.grid_energy);
+  const g = s.grid_energy == null ? null : Number(s.grid_energy);
   const sell = Number(s.sell != null ? s.sell : s.price);
   const imp = g > 0 ? g : 0;
   const exp = g < 0 ? -g : 0;
@@ -1018,7 +1025,8 @@ function makeSlotRow(s) {
     && !(Number.isFinite(socEnd) && socEnd >= 99);
   const projExp = idleStore ? 0 : exp;
   const slotNet = settled
-    ? Number(s.actual_cost || 0) - Number(s.actual_reward || 0)
+    ? (s.incomplete || s.actual_cost == null || s.actual_reward == null
+      ? null : Number(s.actual_cost) - Number(s.actual_reward))
     : imp * Number(s.price) - projExp * sell;
   const gridStr = fmtGrid(g);
   const gridCell = idleStore ? `<span class='muted'>${gridStr}</span>` : gridStr;

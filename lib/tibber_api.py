@@ -1,4 +1,5 @@
 import tibber
+import asyncio
 import time
 import requests
 import json
@@ -17,8 +18,6 @@ from lib.config_retrieval import retrieve_setting
 from lib.constants import logging, systemId0
 from lib.domoticz_updater import domoticz_update
 from lib.clients.mqtt_client_factory import VictronClient
-from gql.transport.exceptions import TransportClosed, TransportQueryError
-from websockets.exceptions import ConnectionClosedError
 
 logging.getLogger("gql.transport").setLevel(logging.ERROR)
 
@@ -49,8 +48,6 @@ def _account_init_worker(delay: float = 5.0):
             time.sleep(delay)
             delay = min(delay * 2, 60.0)            # exponential backoff, capped at 60s
 
-
-threading.Thread(target=_account_init_worker, name="tibber-account-init", daemon=True).start()
 
 client = VictronClient().get_client()
 
@@ -95,7 +92,40 @@ def _install_tibber_backoff_compatibility(home) -> bool:
         module.backoff = _TibberBackoffCompatibility(current)
     return True
 
-def live_measurements(home=None):
+
+def _install_tibber_query_compatibility():
+    """Apply the same retry repair before Account's first network query."""
+    try:
+        module = importlib.import_module("tibber.networking.query_executor")
+        current = getattr(module, "backoff")
+    except (ImportError, AttributeError):
+        return False
+    if not isinstance(current, _TibberBackoffCompatibility):
+        module.backoff = _TibberBackoffCompatibility(current)
+    return True
+
+
+_install_tibber_query_compatibility()
+threading.Thread(target=_account_init_worker, name="tibber-account-init", daemon=True).start()
+
+
+def _install_tibber_close_compatibility(home):
+    """Use gql's public lifecycle API, not tibber.py's removed transport fields."""
+    if not hasattr(home, '_websocket_client'):
+        return
+
+    async def close():
+        websocket_client = home._websocket_client
+        if websocket_client is not None:
+            await websocket_client.close_async()
+            if home._websocket_client is websocket_client:
+                home._websocket_client = None
+
+    # The library also calls this on normal subscription completion.
+    home.close_websocket_connection = close
+
+
+async def live_measurements(home=None):
     # Resolve the account-backed home at CALL time (it's initialised in the
     # background), and skip gracefully if Tibber isn't ready yet — the caller/
     # scheduler will retry.
@@ -104,10 +134,21 @@ def live_measurements(home=None):
         logging.warning("Tibber: live_measurements skipped — account not ready yet.")
         return
 
+    last_received = time.time()
+    last_source_timestamp = None
+    display_timezone = tz.gettz(retrieve_setting('TIMEZONE') or 'Europe/Amsterdam')
+
     @home.event("live_measurement")
     async def log_accumulated(data):
+        nonlocal last_received, last_source_timestamp
         try:
-            ts = datetime.now().replace(microsecond=0)
+            # A replayed/stale provider sample must not reset the watchdog or
+            # label old cumulative counters as newly measured.
+            ts = parser.isoparse(str(data.timestamp))
+            if ts.tzinfo is None or not -30 <= time.time() - ts.timestamp() <= 120:
+                return
+            if last_source_timestamp is not None and ts.timestamp() <= last_source_timestamp:
+                return
             logging.debug(f"Tibber: Imported: {data.accumulated_consumption or 0.000} kWh / {data.accumulated_cost or 0.00} {data.currency} :: "
                           f"Exported: {data.accumulated_production or 0.000} kWh / {data.accumulated_reward or 0.00} {data.currency} :: "
                           f"Pwr Factor: {data.power_factor or 0.000} :: Avg Pwr: {data.average_power} Watts")
@@ -120,7 +161,13 @@ def live_measurements(home=None):
             client.publish("Tibber/home/energy/day/import_peak", payload=f"{{\"value\": \"{data.max_power}\"}}", retain=True)
             client.publish("Tibber/home/energy/day/export_peak", payload=f"{{\"value\": \"{data.max_power_production}\"}}", retain=True)
             client.publish("Tibber/home/energy/day/average_power", payload=f"{{\"value\": \"{data.average_power}\"}}", retain=True)
-            client.publish("Tibber/home/energy/day/last_update", payload=f"{{\"value\": \"{ts}\"}}", retain=True)
+            client.publish("Tibber/home/energy/day/last_update_source",
+                           payload=json.dumps({"value": ts.isoformat()}), retain=True)
+            display_time = ts.astimezone(display_timezone).strftime("%Y-%m-%d %H:%M:%S")
+            client.publish("Tibber/home/energy/day/last_update",
+                           payload=json.dumps({"value": display_time}), retain=True)
+            last_source_timestamp = ts.timestamp()
+            last_received = time.time()
 
             # Update domoticz
             day_total = None
@@ -134,36 +181,34 @@ def live_measurements(home=None):
             else:
                 counter_for_dz = str(0.00)
 
-            domoticz_update(f"N/{systemId0}/Tibber/home/energy/day/euro_day_total", counter_for_dz, f"Tibber Total: {day_total}")
+            await asyncio.to_thread(
+                domoticz_update, f"N/{systemId0}/Tibber/home/energy/day/euro_day_total",
+                counter_for_dz, f"Tibber Total: {day_total}")
 
         except Exception as CallbackError:
             logging.info(f"tibber_api: Error encountered during live measurement data callback method log_accumulated(). Error: {CallbackError}")
 
-    # Start the live feed. This runs forever unless a transport error occurs in which case we need to restart
-    # in most cases to resolve this.
-    logging.info(f"Tibber: Live measurements starting...")
+    logging.info("Tibber: Live measurements starting...")
     try:
+        from lib.stream_watchdog import watch_stream
         _install_tibber_backoff_compatibility(home)
-        home.start_live_feed(user_agent=f"cerbomoticzgx/{retrieve_setting('VERSION')}",
-                             # A finite retry count leaves gql waiting on a failed
-                             # background connection task after a prolonged outage.
-                             # The main service is long-lived, so transient websocket
-                             # reconnects should continue with bounded backoff.
-                             retries=None,
-                             retry_interval=10)
-    except (TransportClosed, ConnectionClosedError, TransportQueryError) as e:
-        # TransportQueryError covers Tibber refusing to start the live stream
-        # (e.g. "unable to start stream ... for device") — typically a transient
-        # Tibber-side issue or a stale/duplicate session. Route it through the
-        # same supervised restart instead of letting it crash main().
-        logging.warning(
-            "Tibber Error: %s. It seems we have a network/connectivity issue. "
-            "This can also be caused by a Tibber API outage or a stale live-feed "
-            "session. Attempting a service restart...",
-            e,
-        )
-        # this will trigger event_handler to restart the whole service
-        client.publish("Cerbomoticzgx/system/shutdown", payload=f"{{\"value\": \"True\"}}", retain=True)
+        _install_tibber_close_compatibility(home)
+        home.tibber_client.user_agent = f"cerbomoticzgx/{retrieve_setting('VERSION')}"
+        await watch_stream(
+            home.start_websocket_loop(retries=None, retry_interval=10),
+            lambda: last_received)
+    finally:
+        try:
+            await asyncio.wait_for(home.close_websocket_connection(), timeout=10)
+        except Exception as error:
+            # Best-effort cleanup only: preserve the original receive failure.
+            logging.warning("Tibber: stream cleanup failed: %s", error)
+        finally:
+            # tibber.py exposes no unregister API. Remove only our own callback
+            # to avoid duplicate publications after reconnecting this same home.
+            callbacks = getattr(home, '_callbacks', {}).get('live_measurement', [])
+            if log_accumulated in callbacks:
+                callbacks.remove(log_accumulated)
 
 
 def dip_peak_data(caller=None, level="CHEAP", day=0, price_cap=0.22):

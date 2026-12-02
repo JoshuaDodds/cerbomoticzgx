@@ -56,6 +56,19 @@ class DummyState:
         return key in self._values
 
 
+@pytest.fixture(autouse=True)
+def _isolate_settlement_cost_basis(monkeypatch, tmp_path):
+    # A DEV test must never update the running controller's accounting file.
+    from lib import ess_cost_basis
+    monkeypatch.setattr(ess_cost_basis, '_path', lambda: str(tmp_path / 'isolated-basis.json'))
+
+
+def _settle_with_fresh_grid(result, **kwargs):
+    """Existing valid-settlement scenarios include fresh provider timestamps."""
+    energy_broker.STATE.set('tibber_last_update', kwargs['now'].isoformat())
+    return energy_broker._settle_prior_slot(result, **kwargs)
+
+
 def test_transiently_empty_forecast_is_rejected_before_replan(monkeypatch):
     from datetime import datetime
 
@@ -90,6 +103,7 @@ def test_hourly_load_profile_normalised(monkeypatch):
 
 
 def test_build_load_forecast_distributes_daily_total(monkeypatch):
+    monkeypatch.setattr(energy_broker._hist, 'read_day', lambda *args: [])
     from datetime import datetime
     monkeypatch.setattr(energy_broker, "retrieve_setting", lambda name: None)
     # 20 kWh forecast for the day (VRM consumption forecast is in Wh).
@@ -195,8 +209,8 @@ def test_ev_smart_forecast_adds_planned_energy_and_publishes_snapshot(monkeypatc
     assert planner_inputs[0][0][1][0]["expected_delivery_kw"] == pytest.approx(12.6)
 
 
-def test_run_now_reserves_full_expected_ev_delivery_in_ess_forecast(monkeypatch):
-    """Run Now must not be planned at zero power merely because current site headroom is low."""
+def test_run_now_respects_household_headroom_in_ess_forecast(monkeypatch):
+    """Run Now cannot promise EV energy that makes the ESS forecast infeasible."""
     from datetime import datetime, timedelta, timezone
     from lib import ev_smart_charge
 
@@ -242,11 +256,12 @@ def test_run_now_reserves_full_expected_ev_delivery_in_ess_forecast(monkeypatch)
         now=start,
     )
 
-    assert captured[0]["expected_delivery_kw"] == pytest.approx(16.0)
+    assert captured[0]["expected_delivery_kw"] == pytest.approx(0.0)
 
 
-def test_ev_replan_rebuilds_and_commits_the_active_previous_quarter(monkeypatch):
-    """The optimizer's +seconds cycle must not move an already-started EV block forward."""
+@pytest.mark.parametrize('block_quarters', [1, 3])
+def test_ev_replan_rebuilds_and_commits_the_active_previous_quarter(monkeypatch, block_quarters):
+    """Restart/replanning must retain the whole running block, not only this quarter."""
     from datetime import datetime, timedelta, timezone
     from lib import ev_smart_charge
 
@@ -272,6 +287,15 @@ def test_ev_replan_rebuilds_and_commits_the_active_previous_quarter(monkeypatch)
             "safe_power_cap_kw": 14,
         }],
     }
+    first = previous['slots'][0]
+    previous['slots'] = [dict(first,
+        start=(quarter + timedelta(minutes=15*i)).isoformat(),
+        end=(quarter + timedelta(minutes=15*(i+1))).isoformat())
+        for i in range(block_quarters)]
+    # A later separate block must remain free for optimization.
+    previous['slots'].append(dict(first,
+        start=(quarter + timedelta(minutes=90)).isoformat(),
+        end=(quarter + timedelta(minutes=105)).isoformat()))
     captured = {}
     settings = {
         "EV_SMART_CHARGE_ENABLED": "True",
@@ -310,7 +334,8 @@ def test_ev_replan_rebuilds_and_commits_the_active_previous_quarter(monkeypatch)
         now=now,
     )
 
-    assert captured["kwargs"]["committed_slot_starts"] == [quarter]
+    assert captured["kwargs"]["committed_slot_starts"] == [
+        quarter + timedelta(minutes=15*i) for i in range(block_quarters)]
     rebuilt = next(
         row for row in captured["slots"] if row["start"] == quarter)
     assert rebuilt["grid_price_eur_per_kwh"] == pytest.approx(0.10)
@@ -1166,6 +1191,7 @@ def test_history_compaction_job_skips_without_duckdb(monkeypatch):
 
 
 def test_load_forecast_prefers_historical_average(monkeypatch):
+    monkeypatch.setattr(energy_broker._hist, 'read_day', lambda *args: [])
     from datetime import datetime
     # Realised 0.8 kW for the 06:00 quarter-hours over the last few days.
     monkeypatch.setattr(energy_broker, "STATE", DummyState({"consumption_total_projected": 20000}))
@@ -1518,14 +1544,14 @@ def test_settlement_writes_predicted_vs_actual(monkeypatch, tmp_path):
     }
 
     # Cycle 1: counters at import 1.0 kWh (€0.20), no export; SoC 80%.
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         res, batt_soc=80.0,
         today_actuals={"imp_kwh": 1.0, "imp_cost": 0.20, "exp_kwh": 0.0, "exp_rev": 0.0}, now=t1)
     assert (tmp_path / "last_slot.json").exists()
     assert not list(tmp_path.glob("ess-*.ndjson"))  # nothing settled yet
 
     # Cycle 2 (next slot): +2.0 kWh exported (+€0.60), SoC fell to 72%.
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         res, batt_soc=72.0,
         today_actuals={"imp_kwh": 1.0, "imp_cost": 0.20, "exp_kwh": 2.0, "exp_rev": 0.60},
         now=t2,
@@ -1583,7 +1609,7 @@ def test_settlement_ignores_extra_cycle_within_same_slot(monkeypatch, tmp_path):
     t0 = datetime(2026, 7, 10, 9, 15, tzinfo=timezone.utc)
 
     def settle(now, imp_cost, soc):
-        energy_broker._settle_prior_slot(
+        _settle_with_fresh_grid(
             res, batt_soc=soc,
             today_actuals={"imp_kwh": 0.0, "imp_cost": imp_cost, "exp_kwh": 0.0, "exp_rev": 0.0},
             now=now)
@@ -1740,13 +1766,13 @@ def test_settlement_does_not_call_grid_load_retain_a_buy_at_soc_floor(
         "schedule": [{"grid_energy": 0.3, "price": 0.30, "sell": 0.30}],
     }
     start = datetime(2026, 8, 15, 6, 45, tzinfo=timezone.utc)
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         result,
         batt_soc=0.0,
         today_actuals={"imp_kwh": 0.0, "imp_cost": 0.0, "exp_kwh": 0.0, "exp_rev": 0.0},
         now=start,
     )
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         result,
         batt_soc=0.0,
         today_actuals={"imp_kwh": 0.3, "imp_cost": 0.09, "exp_kwh": 0.0, "exp_rev": 0.0},
@@ -1789,13 +1815,13 @@ def test_settlement_keeps_retain_instruction_when_floor_soc_ticks_up(
         "schedule": [{"grid_energy": 0.3, "price": 0.30, "sell": 0.30}],
     }
     start = datetime(2026, 8, 16, 5, 45, tzinfo=timezone.utc)
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         result,
         batt_soc=0.0,
         today_actuals={"imp_kwh": 0.0, "imp_cost": 0.0, "exp_kwh": 0.0, "exp_rev": 0.0},
         now=start,
     )
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         result,
         batt_soc=0.3,
         today_actuals={"imp_kwh": 0.448, "imp_cost": 0.14, "exp_kwh": 0.0, "exp_rev": 0.0},
@@ -2182,7 +2208,8 @@ def test_ai_optimizer_applies_pv_nowcast_when_weather_unavailable(monkeypatch):
     assert nowcast.call_args.args[2]["available"] is False
 
 
-def test_ai_optimizer_overlays_ev_and_blocks_stationary_battery_discharge(monkeypatch):
+@pytest.mark.parametrize('device_blocked,allow_ev', [(False, False), (True, False), (True, True), (False, True)])
+def test_ai_optimizer_overlays_ev_and_blocks_stationary_battery_discharge(monkeypatch, device_blocked, allow_ev):
     from datetime import datetime, timedelta, timezone
     import lib.weather as weather
 
@@ -2220,6 +2247,10 @@ def test_ai_optimizer_overlays_ev_and_blocks_stationary_battery_discharge(monkey
         energy_broker, "_apply_appliance_reservations_to_forecast",
         lambda load, **kwargs: (load, {"enabled": False}))
     monkeypatch.setattr(energy_broker, "_apply_pv_nowcast", lambda pv, *args: pv)
+    from lib import ess_execution
+    monkeypatch.setattr(ess_execution, 'snapshot', lambda: (
+        {'discharge_allowed': {'value': 0, 'age_seconds': 1}} if device_blocked else {}))
+    settings['EV_ALLOW_ESS_DISCHARGE'] = '1' if allow_ev else '0'
     selected_start = prices[0]["start"]
     ev_plan = {
         "active": True,
@@ -2285,7 +2316,11 @@ def test_ai_optimizer_overlays_ev_and_blocks_stationary_battery_discharge(monkey
 
     assert energy_broker.run_ai_optimizer() is True
     assert optimizer_calls[0][0][2][next(iter(optimizer_calls[0][0][2]))] == pytest.approx(3.7)
-    assert optimizer_calls[0][1]["discharge_blocked_slots"] == {selected_start}
+    expected_blocks = set() if allow_ev else {selected_start}
+    if device_blocked:
+        expected_blocks.add(start)
+        assert 'prohibits discharge' in published[0]['reason']
+    assert optimizer_calls[0][1].get("discharge_blocked_slots", set()) == expected_blocks
     assert published[0]["schedule"][0]["planned_ev_kwh"] == pytest.approx(3.5)
     assert published[0]["schedule"][0]["non_ev_load_kwh"] == pytest.approx(0.2)
     assert published[0]["schedule"][0]["ev_soc_start"] == pytest.approx(25.0)
@@ -2504,3 +2539,45 @@ def test_sell_hysteresis_never_blocks_exit(monkeypatch, tmp_path):
               "setpoint": 0.0, "current_price": 0.305}
     out = energy_broker._apply_sell_hysteresis(result)
     assert out["control_action"] == "RETAIN"
+
+
+def test_run_now_overlay_produces_feasible_winter_schedule(monkeypatch, tmp_path):
+    """Exercise both real planners, including a prior partial Run Now block."""
+    from datetime import timezone
+    from lib import ev_smart_charge, ai_powered_ess_winter as winter
+    start = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    now = start + timedelta(seconds=5)
+    settings = {
+        'EV_SMART_CHARGE_ENABLED': 'True', 'EV_SMART_CHARGE_APPLY': 'True',
+        'EV_CHARGER_MAX_KW': '17', 'EV_CHARGER_MAX_AMPS': '25',
+        'EV_EXPECTED_DELIVERY_KW': '16', 'ESS_MAX_GRID_IMPORT_KW': '13',
+        'MIN_SOC_RESERVE_WINTER': '0', 'HISTORY_DIR': str(tmp_path),
+    }
+    monkeypatch.setattr(energy_broker, 'retrieve_setting', settings.get)
+    monkeypatch.setattr(winter, 'retrieve_setting', settings.get)
+    monkeypatch.setattr(energy_broker, 'STATE', DummyState({}))
+    job = {'id': 'run-now', 'status': 'active', 'execution_mode': 'run_now',
+           'run_now_requested_at': start.isoformat(),
+           'created_at': start.isoformat(), 'updated_at': start.isoformat(),
+           'ready_by': (start + timedelta(hours=2)).isoformat(),
+           'target_soc': 50, 'current_soc': 40}
+    monkeypatch.setattr(ev_smart_charge, 'load_job', lambda **kw: job)
+    monkeypatch.setattr(ev_smart_charge, 'load_plan_snapshot', lambda **kw: {
+        'job': {'id': 'run-now'}, 'expected_delivery_kw': 16,
+        'slots': [{'start': (start + timedelta(seconds=1)).isoformat(),
+                   'end': (start + timedelta(minutes=15)).isoformat(),
+                   'energy_kwh': 4, 'safe_power_cap_kw': 16}]})
+    monkeypatch.setattr(ev_smart_charge, 'save_plan_snapshot', lambda *a, **kw: None)
+    prices = [{'start': start + timedelta(minutes=15*i), 'total': .35} for i in range(8)]
+    load = {p['start']: 1.0 for p in prices}
+    pv = {p['start']: 0.0 for p in prices}
+    overlaid, context = energy_broker._apply_ev_smart_charge_to_forecast(
+        load, pv, prices, slot_duration_h=.25, current_soc=40, ess_soc=6, now=now)
+    assert context['status'] != 'error'
+    assert context['ess_overlay_applied']
+    assert context['plan']['slots']
+    assert all(v <= 13 * .25 + 1e-6 for v in overlaid.values())
+    assert max(overlaid.values()) > 1
+    result = winter.OptimizationEngine().optimize(
+        6, prices, overlaid, pv, discharge_blocked_slots=[p['start'] for p in prices])
+    assert result and len(result['schedule']) == 8

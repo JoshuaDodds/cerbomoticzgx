@@ -2,11 +2,12 @@
 
 Tesla bills the Fleet API per call and gives each account a $10/month credit. This
 module requires normal billable calls to pass ``spend(category)``, which atomically
-checks a per-category daily cap and refuses (returns False, records nothing) once a
+checks an effective per-category daily cap and refuses (returns False, records nothing) once a
 guard is hit. Safety-critical stops may explicitly bypass the guard, and vehicle-pushed
-streaming signals cannot be blocked, so a €0.25 monthly margin is retained.
+streaming signals cannot be blocked, so a $0.25 monthly margin is retained.
 
-Daily caps are bounded by a separate runaway ceiling, while every normal request is
+The standard command cap gains elapsed-month unused-credit headroom.
+Daily request spend is bounded by a separate runaway ceiling, while every normal request is
 also checked against the all-in monthly estimate. Misconfigured daily caps are clamped
 automatically, so one retry loop cannot consume the full monthly allowance at once.
 
@@ -18,6 +19,8 @@ after which paid requests and approximate live streaming signals accumulate loca
 import os
 import json
 import threading
+import calendar
+import math
 from datetime import datetime, timezone
 
 from lib.constants import logging
@@ -145,11 +148,38 @@ class TeslaBudget:
         except OSError as e:                       # pragma: no cover - disk failure
             logging.warning("tesla_budget: could not persist counters to %s: %s", self._path, e)
 
+    def _effective_caps(self, state):
+        """Carry unused elapsed-month credit into command headroom.
+
+        Only the standard command cap is elastic; explicitly lowered limits and
+        data/wake limits retain their meaning. Credit accrues for completed UTC
+        days, includes streaming spend, and never raises the aggregate $2/day
+        runaway breaker or monthly all-in ceiling.
+        """
+        caps = dict(self._caps)
+        if caps.get("command") != DEFAULT_DAILY_CAPS["command"]:
+            return caps
+        now = self._clock()
+        days = calendar.monthrange(now.year, now.month)[1]
+        accrued = MONTHLY_SAFETY_CEILING_USD * (now.day - 1) / days
+        prior_spend = max(0.0, self._spent_usd_month(state) - self._spent_usd(state))
+        carry = max(0.0, accrued - prior_spend)
+        extra = min(carry, max(0.0, DAILY_SAFETY_CEILING_USD
+                               - projected_daily_cost_usd(self._caps)))
+        caps["command"] += math.floor((extra + 1e-9) / UNIT_COST_USD["command"])
+        return caps
+
     def allow(self, category: str, n: int = 1) -> bool:
-        """True if n more calls of this category fit under today's cap (no state change)."""
+        """Read-only preview of the same ordinary-request guards as spend()."""
+        if category not in UNIT_COST_USD or not isinstance(n, int) or n <= 0:
+            return False
         with self._lock:
             d = self._load()
-            return (d["counts"].get(category, 0) + n) <= self._caps.get(category, 0)
+            cost = UNIT_COST_USD[category] * n
+            return ((d["counts"].get(category, 0) + n)
+                    <= self._effective_caps(d).get(category, 0)
+                    and self._spent_usd(d) + cost <= DAILY_SAFETY_CEILING_USD + 1e-9
+                    and self._spent_usd_month(d) + cost <= MONTHLY_SAFETY_CEILING_USD + 1e-9)
 
     def spend(self, category: str, n: int = 1, critical: bool = False) -> bool:
         """Atomic check-and-record. Returns False and records nothing if it would breach a guard.
@@ -165,6 +195,8 @@ class TeslaBudget:
             (this is the real bound; charging is bursty so a monthly guard fits it, not a daily one);
           * per-day runaway breaker — a stuck loop can't burn more than ~a dollar in a single day.
         """
+        if category not in UNIT_COST_USD or not isinstance(n, int) or n <= 0:
+            return False
         with self._lock:
             d = self._load()
             if not critical:
@@ -180,14 +212,20 @@ class TeslaBudget:
                             BLOCKED_LOG_INTERVAL_S // 60,
                         )
                     return False
-                if (d["counts"].get(category, 0) + n) > self._caps.get(category, 0):
+                if self._spent_usd(d) + UNIT_COST_USD[category] * n > DAILY_SAFETY_CEILING_USD + 1e-9:
+                    if self._should_log_block(category, "daily_dollars", d):
+                        logging.warning("tesla_budget: BLOCKED %s — aggregate daily runaway ceiling $%.2f reached.",
+                                        category, DAILY_SAFETY_CEILING_USD)
+                    return False
+                effective_caps = self._effective_caps(d)
+                if (d["counts"].get(category, 0) + n) > effective_caps.get(category, 0):
                     if self._should_log_block(category, "daily", d):
                         logging.info(
                             "tesla_budget: BLOCKED %s — daily runaway cap %d "
                             "reached (spent $%.3f today). Further identical "
                             "messages are suppressed for %d minutes.",
                             category,
-                            self._caps.get(category, 0),
+                            effective_caps.get(category, 0),
                             self._spent_usd(d),
                             BLOCKED_LOG_INTERVAL_S // 60,
                         )
@@ -246,7 +284,8 @@ class TeslaBudget:
             return {
                 "date": d["date"],
                 "counts": dict(d["counts"]),
-                "caps": dict(self._caps),
+                "caps": self._effective_caps(d),
+                "configured_caps": dict(self._caps),
                 "spent_usd": round(self._spent_usd(d), 4),
                 "projected_month_usd": round(projected_monthly_cost_usd(self._caps), 2),
             }

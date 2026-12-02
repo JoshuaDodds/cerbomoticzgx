@@ -3,7 +3,15 @@
 import ast
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import datetime as RealDatetime, timedelta, timezone
+
+
+class datetime(RealDatetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2030, 1, 1, 12, tzinfo=timezone.utc)
+        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
 
 import pytest
 
@@ -36,6 +44,7 @@ DEFAULTS = {
 
 @pytest.fixture
 def settings(monkeypatch, tmp_path):
+    monkeypatch.setattr(winter, "datetime", datetime)
     values = dict(DEFAULTS)
     values['HISTORY_DIR'] = str(tmp_path / 'no-history')
     winter._load_uncertainty_model.cache_clear()
@@ -100,7 +109,7 @@ def test_normal_plan_charges_only_for_house_coverage_not_user_max(settings):
     assert not _active_sells(result)
 
 
-def test_peak_import_does_not_protect_battery_for_later_cheap_window(settings):
+def test_peak_import_does_not_protect_battery_for_later_cheap_window(settings, monkeypatch):
     """A narrow future trough must not force peak-price household imports."""
     settings.update({
         'BATTERY_CAPACITY_KWH': '42',
@@ -113,6 +122,10 @@ def test_peak_import_does_not_protect_battery_for_later_cheap_window(settings):
         'ESS_BATTERY_CYCLE_COST': '0.01',
         'ESS_ARBITRAGE_MARGIN': '0',
     })
+    # Isolate the coverage regression from calendar-day window eligibility,
+    # which has dedicated tests below. This scenario requires a narrow trough.
+    monkeypatch.setattr(winter.OptimizationEngine, '_replenishment_windows',
+                        lambda self, slots: [(24, 24), (73, 102)])
     tariffs = [0.50] * 24 + [0.39] + [0.45] * 48 + [0.38] * 30
     result = winter.OptimizationEngine().optimize(
         98, _prices(tariffs, minutes=15), [0.5] * len(tariffs),
@@ -163,7 +176,7 @@ def test_load_uncertainty_is_learned_from_measured_settlement_history(settings, 
         json.dumps({
             'kind': 'settlement',
             'incomplete': False,
-            'predicted_load_kwh': 0.2,
+            'predicted_non_ev_load_kwh': 0.2,
             'base_load_kwh': 0.3,
             'load_meter_quality': 'measured',
             'ev_meter_quality': 'measured',
@@ -194,7 +207,7 @@ def test_unclassified_raw_actual_load_never_trains_uncertainty(settings, tmp_pat
         json.dumps({
             'kind': 'settlement',
             'incomplete': False,
-            'predicted_load_kwh': 0.2,
+            'predicted_non_ev_load_kwh': 0.2,
             'actual_load_kwh': 4.2,  # could be EV-contaminated legacy load
             'base_load_kwh': None,
             'load_meter_quality': 'measured',
@@ -221,7 +234,7 @@ def test_uncertainty_cache_refreshes_when_history_file_changes(settings, tmp_pat
     first = winter.OptimizationEngine().uncertainty_model
     row = json.dumps({
         'kind': 'settlement', 'incomplete': False,
-        'predicted_load_kwh': 0.2, 'base_load_kwh': 0.3,
+        'predicted_non_ev_load_kwh': 0.2, 'base_load_kwh': 0.3,
         'load_meter_quality': 'measured', 'ev_meter_quality': 'measured',
     })
     history.write_text((row + '\n') * 60, encoding='utf-8')
@@ -231,6 +244,34 @@ def test_uncertainty_cache_refreshes_when_history_file_changes(settings, tmp_pat
     assert first['source'] == 'bounded_fallback'
     assert second['source'] == 'settlement_history'
     assert second['samples'] == 60
+
+
+@pytest.mark.parametrize('explicit_base', [True, False])
+def test_ev_forecast_does_not_mask_household_underprediction(settings, tmp_path, explicit_base):
+    record = {
+        'kind': 'settlement', 'predicted_load_kwh': 3.2,
+        'predicted_ev_charge_kwh': 3.0, 'base_load_kwh': .3,
+        'load_meter_quality': 'measured', 'ev_meter_quality': 'measured',
+    }
+    if explicit_base:
+        record['predicted_non_ev_load_kwh'] = .2
+    (tmp_path / 'ess-2030-01-01.ndjson').write_text((json.dumps(record) + '\n') * 60)
+    settings['HISTORY_DIR'] = str(tmp_path)
+    model = winter.OptimizationEngine().uncertainty_model
+    assert model['source'] == 'settlement_history'
+    assert model['rate'] == .25
+
+
+def test_unknown_ev_forecast_and_nonfinite_energy_do_not_train(settings, tmp_path):
+    record = {
+        'kind': 'settlement', 'predicted_load_kwh': 3.2, 'base_load_kwh': .3,
+        'load_meter_quality': 'measured', 'ev_meter_quality': 'measured',
+    }
+    rows = [record, dict(record, predicted_non_ev_load_kwh=float('nan')),
+            dict(record, predicted_non_ev_load_kwh=.2, base_load_kwh=float('inf'))]
+    (tmp_path / 'ess-2030-01-01.ndjson').write_text('\n'.join(map(json.dumps, rows * 60)))
+    settings['HISTORY_DIR'] = str(tmp_path)
+    assert winter.OptimizationEngine().uncertainty_model['samples'] == 0
 
 
 def test_ordinary_profitable_spread_never_actively_exports(settings):
@@ -551,3 +592,28 @@ def test_high_price_uses_energy_above_winter_backup_reserve(settings):
         for step in result['schedule'][:2]
     )
     assert min(step['soc_end'] for step in result['schedule']) >= 40
+
+
+def test_next_day_cheaper_tariffs_do_not_exclude_today_refill(settings):
+    engine = winter.OptimizationEngine()
+    start = (datetime.now().astimezone() + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    slots = [{'start': start + timedelta(hours=i), 'buy': price}
+             for i, price in enumerate([.30]*6 + [.60]*18 + [.10]*24)]
+    windows = engine._replenishment_windows(slots)
+    assert any(a <= 0 <= b for a, b in windows)
+    assert any(a <= 24 <= b for a, b in windows)
+
+
+def test_today_demand_gets_cheap_energy_even_if_tomorrow_is_cheaper(settings):
+    settings.update({'ESS_MIN_SELL_PRICE': '2', 'ESS_BATTERY_CYCLE_COST': '0.01',
+                     'ESS_ARBITRAGE_MARGIN': '0', 'OPTIMIZER_SOC_STEP_PCT': '1'})
+    start = (datetime.now().astimezone()+timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    values = [.30]*6 + [.60]*18 + [.10]*24
+    tariffs = [{'start': start+timedelta(hours=i), 'total': p}
+               for i, p in enumerate(values)]
+    result = winter.OptimizationEngine().optimize(20, tariffs, [0]*6+[.5]*18+[.5]*24, [0]*48)
+    assert any(s['control_action'] == 'BUY' for s in result['schedule'][:6])
+    assert any(s['action'] == 'self_supply' for s in result['schedule'][6:24])
+    assert all(s['soc_end'] >= 20-1e-6 for s in result['schedule'])

@@ -2128,13 +2128,30 @@ def _historical_load_by_slot(days: int = 3) -> dict:
 def _build_load_forecast_by_slot(price_slots: list, slot_duration_h: float) -> dict:
     """Build a per-slot house-load forecast (kWh) keyed by slot start time.
 
-    Primary model: the trailing 3-day average of the *realised* load for that
-    slot-of-day (so 06:00 reflects the real morning draw rather than assuming
-    solar covers it). Falls back to the diurnal-profile distribution of the
-    estimated daily consumption for any slot without recent history.
+    Primary model: measured EV-excluded settlement energy, blending the prior
+    three days with the prior week. Sparse buckets retain the legacy power
+    profile, then the daily-consumption fallback.
     """
     from datetime import timedelta as _td
     hist = _historical_load_by_slot(3)
+    # Integrated, quality-qualified base energy is a better predictor than a
+    # single power snapshot and remains valid during heavy battery activity.
+    from lib.household_forecast import measured_load_profile
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        site_timezone = ZoneInfo(str(retrieve_setting('TIMEZONE') or 'Europe/Amsterdam'))
+        now = _dt.now(site_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        logging.warning("AI_ESS: invalid load-profile timezone, using local clock: %s", error)
+        now = _dt.now().astimezone()
+    history_dir = retrieve_setting('HISTORY_DIR') or 'data/history'
+    try:
+        records = [row for age in range(8)
+                   for row in _hist.read_day(now.date() - _td(days=age), history_dir)]
+        hist.update(measured_load_profile(records, now))
+    except (OSError, ValueError, TypeError) as error:
+        logging.warning("AI_ESS: measured load profile unavailable: %s", error)
     daily_kwh = _estimate_daily_consumption_kwh()
     profile = _hourly_load_profile()
     out = {}
@@ -2214,10 +2231,10 @@ def _apply_ev_smart_charge_to_forecast(
 
     This is deliberately a forecast enrichment boundary: the pure EV planner has
     no Tesla/MQTT effects, and a disabled feature returns the caller's original
-    object unchanged.  The requested EV power is only a ceiling.  Maxem remains
-    authoritative for instantaneous 25 A/phase overload protection; subsequent
-    replans consume the new measured SoC/ABB energy instead of fighting a temporary
-    Maxem reduction.
+    object unchanged. The requested EV power is only a ceiling; EVCS hardware
+    limits remain authoritative. Forecast headroom is not real-time per-phase
+    load balancing. Subsequent replans use measured SoC/ABB energy to account
+    for delivery below the requested ceiling.
     """
     context = {
         "enabled": False,
@@ -2369,10 +2386,10 @@ def _apply_ev_smart_charge_to_forecast(
                     "pv_opportunity_cost_eur_per_kwh": sell,
                     "supply_forecast_known": True,
                     # Reserve forecast site headroom before the stationary ESS
-                    # optimization. Maxem remains the real-time authority, but
-                    # the plan must not assume full EV power on top of house load.
+                    # optimization. Run Now changes timing, not physical site
+                    # capacity: it must also reserve power for household load.
                     "expected_delivery_kw": expected_delivery_kw if (
-                        allow_ess_discharge or run_now_job
+                        allow_ess_discharge
                     ) else min(
                         expected_delivery_kw,
                         max(0.0, site_import_limit_kw + (pv_part - base_part) / 0.25),
@@ -2409,7 +2426,7 @@ def _apply_ev_smart_charge_to_forecast(
                         # mark the price/timeline tentative.
                         "expected_delivery_kw": (
                             expected_delivery_kw if (
-                                allow_ess_discharge or run_now_job
+                                allow_ess_discharge
                             ) else min(
                                 expected_delivery_kw,
                                 max(0.0, site_import_limit_kw - unknown_horizon_base_kw),
@@ -2419,14 +2436,18 @@ def _apply_ev_smart_charge_to_forecast(
                 cursor += _td(minutes=15)
             planning_slots.sort(key=lambda row: row["start"])
 
-        # Preserve an already-selected quarter once it has begun. The broker
+        # Preserve an already-running contiguous block once it has begun. The broker
         # normally replans a few seconds after every quarter boundary; dropping
         # that active quarter made the start recede by 15 minutes on every cycle.
         # If the native ESS horizon has already advanced, rebuild only that one
         # committed candidate from the previous atomically-published EV plan.
         committed_starts = []
+        # Run Now is rebuilt chronologically from the current instant. Its old
+        # partial-slot start is not a native quarter boundary; reinserting it
+        # would bypass newly calculated headroom with the previous power cap.
         if (
-            isinstance(job, dict)
+            not run_now_job
+            and isinstance(job, dict)
             and isinstance(previous_plan, dict)
             and str((previous_plan.get("job") or {}).get("id") or "")
             == str(job.get("id") or "")
@@ -2434,15 +2455,28 @@ def _apply_ev_smart_charge_to_forecast(
             slots_by_start = {
                 round(row["start"].timestamp()): row for row in planning_slots
             }
+            previous_slots = []
             for row in previous_plan.get("slots") or ():
                 try:
                     start = _coerce_datetime(row["start"])
                     end = _coerce_datetime(row["end"])
+                    if float(row.get("energy_kwh") or 0.0) > 0.0:
+                        previous_slots.append((start, end, row))
                 except (KeyError, TypeError, ValueError):
                     continue
+            previous_slots.sort(key=lambda item: item[0])
+            running_end = None
+            for start, end, _ in previous_slots:
+                if start <= planned_at < end:
+                    running_end = end
+                elif running_end is not None and start <= running_end:
+                    running_end = max(running_end, end)
+                elif running_end is not None:
+                    break
+            for start, end, row in previous_slots:
                 if not (
-                    start.timestamp() <= planned_at.timestamp() < end.timestamp()
-                    and float(row.get("energy_kwh") or 0.0) > 0.0
+                    running_end is not None
+                    and end > planned_at and start < running_end
                 ):
                     continue
                 committed_starts.append(start)
@@ -2480,7 +2514,7 @@ def _apply_ev_smart_charge_to_forecast(
                             "pv_opportunity_cost_eur_per_kwh")
                         existing["supply_forecast_known"] = bool(
                             row.get("supply_forecast_known", True))
-                    if not existing.get("expected_delivery_kw"):
+                    if existing.get("expected_delivery_kw") is None:
                         existing["expected_delivery_kw"] = float(
                             row.get("safe_power_cap_kw")
                             or previous_plan.get("expected_delivery_kw")
@@ -2874,6 +2908,9 @@ def _publish_plan_json(result, *, batt_soc, price_points, pv_remaining,
             'ev_smart_charge': _json_safe(
                 (result.get('ev_smart_charge') or {}).get('plan') or {}
             ),
+            'device_constraints': _json_safe(result.get('device_constraints') or {}),
+            'device_discharge_block': result.get('device_discharge_block'),
+            'execution_warning': result.get('execution_warning'),
             'optimizer_guardrails': _json_safe(
                 result.get('optimizer_guardrails') or _optimizer_guardrails_snapshot()
             ),
@@ -3098,6 +3135,8 @@ def _append_history(
         record = {
             "ts": now.isoformat(),
             "kind": "cycle",
+            "device_constraints": result.get('device_constraints') or {},
+            "device_discharge_block": result.get('device_discharge_block'),
             "optimizer_mode": result.get('optimizer_mode') or OPTIMIZER_MODE,
             "active_strategy": result.get('strategy'),
             "controller_authority": result.get('controller_authority') or 'optimizer',
@@ -3377,6 +3416,8 @@ def _settle_prior_slot(
             # comes from the ABB meter because Tesla SoC is rounded/modelled.
             'ev_soc': _f(STATE.get('tesla_soc')),
             'slot_key': cur_slot,
+            'grid_updated_at': (STATE.get('tibber_last_update_source')
+                                or STATE.get('tibber_last_update')),
         }
         sched0 = (result.get('schedule') or [{}])[0]
         settlement_weather = result.get('weather_context') or {}
@@ -3392,6 +3433,8 @@ def _settle_prior_slot(
 
         w0 = _slot_weather(sched0)
         cur['prediction'] = {
+            'device_constraints': result.get('device_constraints') or {},
+            'device_discharge_block': result.get('device_discharge_block'),
             'control_action': result.get('control_action'),
             # Store the original planner explanation with the slot snapshot.
             # A closed Timeline row should retain why the optimizer selected the
@@ -3462,6 +3505,11 @@ def _settle_prior_slot(
             except Exception:
                 gap_s = None
             incomplete = (gap_s is None) or (gap_s > slot_h * 3600 * 1.6)
+            from lib.settlement_quality import timestamp_fresh, interval_issue
+            grid_fresh = timestamp_fresh(cur.get('grid_updated_at'), now)
+            previous_fresh = timestamp_fresh(prev.get('grid_updated_at'), _dt.fromisoformat(prev['ts']))
+            grid_quality = 'measured' if grid_fresh and previous_fresh else (
+                'recovery' if grid_fresh else 'stale')
 
             imp_kwh, exp_kwh = _diff('day_import_kwh'), _diff('day_export_kwh')
             imp_cost, exp_rev = _diff('day_import_cost'), _diff('day_export_reward')
@@ -3501,6 +3549,23 @@ def _settle_prior_slot(
                         ev_meter_quality = 'measured'
             soc_start, soc_end = prev.get('soc'), cur.get('soc')
             soc_delta = (soc_end - soc_start) if (soc_start is not None and soc_end is not None) else None
+            quality_issue = interval_issue({
+                'slot_start': prev['ts'], 'slot_end': now.isoformat(),
+                'slot_duration_h': slot_h, 'incomplete': incomplete,
+                'grid_meter_quality': grid_quality,
+                'soc_start': soc_start, 'soc_end': soc_end,
+                'actual_import_kwh': imp_kwh, 'actual_export_kwh': exp_kwh,
+            }, capacity_kwh=_get_float_setting('BATTERY_CAPACITY_KWH', 45.0),
+                max_battery_kw=max(_get_float_setting('ESS_MAX_CHARGE_KW', 16.0),
+                                   _get_float_setting('ESS_MAX_DISCHARGE_KW', 16.0)),
+                max_grid_kw=max(_get_float_setting('ESS_MAX_GRID_IMPORT_KW', 17.0),
+                               _get_float_setting('ESS_MAX_GRID_EXPORT_KW', 16.0)))
+            if quality_issue:
+                incomplete = True
+                imp_kwh = exp_kwh = imp_cost = exp_rev = None
+                pv_kwh = load_act_wh = ev_kwh = None
+                load_meter_quality = ev_meter_quality = 'incomplete_interval'
+
             ev_soc_start, ev_soc_end = prev.get('ev_soc'), cur.get('ev_soc')
             actual_net = (exp_rev - imp_cost) if (exp_rev is not None and imp_cost is not None) else None
             actual_load_kwh = load_act_wh / 1000.0 if load_act_wh is not None else None
@@ -3548,7 +3613,7 @@ def _settle_prior_slot(
             cost_basis_now = None
             try:
                 from lib import ess_cost_basis
-                if soc_start is not None and soc_end is not None:
+                if not incomplete and soc_start is not None and soc_end is not None:
                     cb = ess_cost_basis.update_from_slot(
                         soc_start=soc_start,
                         soc_end=soc_end,
@@ -3565,6 +3630,11 @@ def _settle_prior_slot(
             settlement = {
                 'ts': now.isoformat(),
                 'kind': 'settlement',
+                'slot_duration_h': slot_h,
+                'grid_meter_quality': grid_quality,
+                'quality_issue': quality_issue,
+                'grid_updated_at_start': prev.get('grid_updated_at'),
+                'grid_updated_at_end': cur.get('grid_updated_at'),
                 'slot_start': prev.get('ts'),
                 'slot_end': now.isoformat(),
                 'incomplete': incomplete,
@@ -3638,6 +3708,17 @@ def _settle_prior_slot(
                 'price_sell': pred.get('price_sell'),
                 'cost_basis_eur_per_kwh': round(cost_basis_now, 4) if cost_basis_now is not None else None,
             }
+            from lib.ess_execution import delivery_shortfall
+            settlement['device_constraints_start'] = pred.get('device_constraints') or {}
+            settlement['device_constraints_end'] = result.get('device_constraints') or {}
+            warning = delivery_shortfall(settlement)
+            settlement['execution_warning'] = warning
+            if warning:
+                logging.warning("AI_ESS: %s (slot %s, import %.3f kWh, SoC %s -> %s)",
+                                warning, settlement['slot_start'], imp_kwh or 0.0,
+                                soc_start, soc_end)
+                result['execution_warning'] = warning
+                result['reason'] = f"{result.get('reason', '')}. Previous interval: {warning}"
             _hist.append(now.date(), settlement, history_dir)
 
         # Persist this cycle's snapshot for the next settlement (atomic).
@@ -3898,8 +3979,20 @@ def _run_ai_optimizer_once():
         }
         allow_ev_from_ess = _is_truthy(
             retrieve_setting('EV_ALLOW_ESS_DISCHARGE'), False)
-        if (ev_context.get('ess_overlay_applied')
-                and discharge_blocked_slots and not allow_ev_from_ess):
+        if not ev_context.get('ess_overlay_applied') or allow_ev_from_ess:
+            discharge_blocked_slots = set()
+        from lib import ess_execution
+        device_constraints = ess_execution.snapshot()
+        device_block = ess_execution.discharge_block_reason(device_constraints, batt_soc)
+        if device_block and forecast_slots:
+            native_start = forecast_slots[0]['start']
+            target_h = max(1.0, _get_float_setting('OPTIMIZER_SLOT_MINUTES', 15.0)) / 60.0
+            subdivisions = max(1, int(round(slot_duration_h / target_h)))
+            discharge_blocked_slots.update(
+                native_start + _td_hours(index * slot_duration_h / subdivisions)
+                for index in range(subdivisions))
+            logging.warning("AI_ESS: %s; current interval planned without battery discharge.", device_block)
+        if discharge_blocked_slots:
             result = optimize_schedule(
                 batt_soc, prices, load_forecast, pv_forecast,
                 discharge_blocked_slots=discharge_blocked_slots,
@@ -3921,6 +4014,10 @@ def _run_ai_optimizer_once():
         # The startup selector is authoritative. Publishing this on every plan
         # makes the active engine observable without inferring it from behavior.
         result['optimizer_mode'] = OPTIMIZER_MODE
+        result['device_constraints'] = device_constraints
+        result['device_discharge_block'] = device_block
+        if device_block:
+            result['reason'] = f"{result.get('reason', '')}. {device_block}"
         result['onecta_hvac'] = onecta_hvac
         result['ev_smart_charge'] = ev_context
         _annotate_result_with_ev_plan(result, ev_context)
