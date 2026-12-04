@@ -149,7 +149,8 @@ def test_hvac_dashboard_uses_capability_driven_compact_controls():
     assert "unit.cloud_connected === false" in js
     assert 'status = "Offline"' in js
     assert 'status = "Error"' in js
-    assert 'status = "Warning"' in js
+    assert 'status = health.warning ? "Warning" : "Caution"' in js
+    assert 'class="hvac-health-details"' in js
     assert "controlEnabled && unit.cloud_connected !== false" in js
     assert "data-hvac-temp-step" in js
     assert "temperatureSpec(unit)" in js
