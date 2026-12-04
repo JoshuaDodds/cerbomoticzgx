@@ -157,6 +157,9 @@ main { padding: 12px 16px 80px; max-width: 1100px; margin: 0 auto; }
 .is-running .hvac-status-pill { background: rgba(22, 101, 52, .36); color: var(--hvac-on); }
 .hvac-status-pill.is-alert { background: rgba(245, 158, 11, .16); color: #fbbf24; }
 .hvac-status-pill.is-error { background: rgba(239, 68, 68, .16); color: #fca5a5; }
+.hvac-health-details summary { cursor: pointer; }
+.hvac-health-details summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.hvac-health-details p { max-width: 48ch; font-size: 13px; font-weight: normal; line-height: 1.5; }
 .hvac-unit-meta { margin-top: 3px; color: var(--muted); font-size: 12.5px; }
 .hvac-mode-row { margin-top: 12px; }
 .hvac-master-switch, .hvac-small-switch { position: relative; flex: 0 0 auto; padding: 0; border: 0; border-radius: 999px; background: var(--panel-2); cursor: pointer; transition: background .15s ease; }
