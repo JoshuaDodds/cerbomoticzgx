@@ -718,7 +718,14 @@ main { padding: 12px 16px 80px; max-width: 1100px; margin: 0 auto; }
 .btn-toggle[data-ai-override].active { background: #fca5a5; border-color: #fca5a5; color: #2b0b0b; }
 .banner { padding: 10px 12px; border-radius: 8px; background: #3a2a12; border: 1px solid #6b4e1f; color: #f5d99b; margin-bottom: 12px; }
 
-#tab-vehicle .evcs-balance { grid-column: 1 / -1; font-size: 13px; overflow-x: auto; }
-.evcs-balance table { width: 100%; max-width: 640px; margin: 6px 0; font-variant-numeric: tabular-nums; }
-.evcs-balance td, .evcs-balance th { padding: 3px; text-align: right; }
-.evcs-balance .evcs-tight { color: var(--accent); font-weight: 600; }
+#tab-vehicle .evcs-balance { display: flex; align-items: center; gap: 18px; font-size: 13px; }
+.evcs-phases { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; color: var(--muted); }
+.evcs-phases span { white-space: nowrap; }
+.evcs-phases strong { display: inline-block; min-width: 6ch; color: var(--text); font-size: 17px; font-variant-numeric: tabular-nums; }
+#evcs-reason { line-height: 1.4; }
+@media (max-width: 760px) {
+  #tab-vehicle .evcs-balance { display: block; }
+  .evcs-phases { gap: 4px; font-size: 12px; }
+  .evcs-phases strong { font-size: 15px; }
+  #evcs-reason { margin-top: 4px; min-height: 2.8em; }
+}

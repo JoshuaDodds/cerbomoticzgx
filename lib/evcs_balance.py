@@ -37,8 +37,10 @@ def capacity(values, cap=LIMIT):
     rows = []
     for i in range(1, 4):
         grid, out, ev = (values[f"{kind}{i}"] for kind in ("grid", "out", "ev"))
-        if ev < 0 or ev > 32 or out < 0 or ev > out + 1:
-            raise ValueError(f"Inconsistent L{i} readings")
+        if ev < 0 or ev > 32:
+            raise ValueError(f"Invalid EV meter current on L{i}")
+        # Grid and VE.Bus AC-out are signed, independently sampled net flows.
+        # Neither must exceed the EV branch draw. Export cannot add headroom.
         house = max(0, out - ev)
         base = max(house, grid - ev)
         rows.append(dict(grid=grid, out=out, ev=ev, house=round(house, 2),

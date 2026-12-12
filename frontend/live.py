@@ -365,6 +365,8 @@ class MqttLive:
             if key in energy_keys:
                 self._integrate_house_energy_locked(monotonic_now)
             self._values[key] = value
+            if key in ("ev_l1_a", "ev_l2_a", "ev_l3_a"):
+                self._values[key + "_received"] = monotonic_now
             if key.startswith("victron_schedule_"):
                 self._values["victron_schedule_updated_at"] = now.isoformat()
             if key == "load_actual_today_wh":
@@ -516,6 +518,10 @@ class MqttLive:
         out["ev_l1_a"] = _num("ev_l1_a")
         out["ev_l2_a"] = _num("ev_l2_a")
         out["ev_l3_a"] = _num("ev_l3_a")
+        phase_times = [vals.get(f"ev_l{i}_a_received") for i in (1, 2, 3)]
+        out["ev_phase_age_s"] = (
+            time.monotonic() - min(phase_times) if None not in phase_times else None
+        )
         # Tesla vehicle status (read-only mirror of the MQTT bus; no Fleet API cost).
         out["veh_soc"] = _num("veh_soc")
         out["veh_soc_limit"] = _num("veh_soc_limit")

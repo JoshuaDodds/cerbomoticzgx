@@ -2,11 +2,11 @@
 
 ## First iteration · December 2026
 
-The Vehicle panel shows the calculation while the EV controller runs, including
-when the car is idle. Enable **Balance EVCS phase loads** in Configuration
+The Vehicle panel shows measured ABB current for L1, L2 and L3 and a short
+reason for the charging limit. It keeps the last readings visible during gaps
+and labels stale meter data. Enable **Balance EVCS phase loads** in Configuration
 (`EVCS_LOAD_BALANCING_ENABLED=True`) after checking the phase mapping. The
-setting defaults off and requires a restart. In the disabled state the panel
-is an estimate and the existing charge controller still handles ordinary starts.
+setting defaults off and requires a restart. With balancing off, the existing charge controller still handles ordinary starts.
 
 The installation has 3 × 25 A service and the charger behind inverter AC-out.
 The operational target is 24 A on **each** phase. The EVCS maximum is read
@@ -21,8 +21,8 @@ A dedicated MQTT client watches these N/ paths under the configured portal.
 It subscribes without issuing read requests. The existing service keepalive
 refreshes quiet GX values every 30 seconds. Retained startup samples are
 ignored and disconnect clears observations. Startup logs the configured mode
-once. Routine diagnostics stay on the Vehicle panel, with command changes
-and failures in the logs.
+once. The Vehicle panel summarizes the current state. Logs record command changes
+and failures.
 
 | Source | Path |
 | --- | --- |
@@ -35,9 +35,9 @@ and failures in the logs.
 For each phase, subtract the measured ABB current from the higher of grid
 and AC-out current. Floor the non-EV estimate at zero. Subtract that estimate
 from 24 A. Use the smallest remaining allowance across all phases, the live
-EVCS maximum and EV_CHARGER_MAX_AMPS, rounded down to whole amps. A negative
-grid reading cannot offset a heavily loaded AC-out phase. The displayed kW
-estimate assumes three phases at 230 V. Actual delivered power can differ.
+EVCS maximum and EV_CHARGER_MAX_AMPS, rounded down to whole amps. Both grid and
+AC-out readings can be negative. Export on one path never offsets a load on
+the other path or another phase, and never increases the 24 A allowance.
 The planner caps expected delivery by the equipment ceiling and existing
 sustained-power setting. Momentary headroom does not rewrite future slots.
 

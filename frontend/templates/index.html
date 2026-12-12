@@ -214,6 +214,14 @@
                     title="Force an on-demand status check now (healthy Fleet Telemetry is free; a disconnected or stale stream uses one budget-capped Fleet API read and may wake the car)">Refresh data</button>
           </div>
           <div id="vehicle"><span class="muted">waiting for vehicle status…</span></div>
+          <section class="metric evcs-balance" aria-label="Measured EV charging current">
+            <div class="evcs-phases">
+              <span>L1 <strong id="evcs-l1">—</strong></span>
+              <span>L2 <strong id="evcs-l2">—</strong></span>
+              <span>L3 <strong id="evcs-l3">—</strong></span>
+            </div>
+            <div id="evcs-reason" class="muted">Waiting for the EV meter</div>
+          </section>
           <!-- <p class="cfg-note">Live status mirrored from the MQTT bus — read-only, no Tesla API cost.
             The controller only contacts the car when it needs to act (see the Tesla cost controls).
             <strong>Refresh data</strong> forces an on-demand status check now. Healthy Fleet

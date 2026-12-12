@@ -247,3 +247,18 @@ def test_one_live_stream_cannot_mask_another_failing(monkeypatch, live_key):
     bal.samples[live_key] = (2, clock.now)
     assert not bal.permit()
     assert writes() == [("StartStop", 0)]
+
+
+def test_signed_ac_out_does_not_interrupt_charging(monkeypatch):
+    bal, send, writes, clock = setup_meter(
+        monkeypatch, out1=-0.27, grid1=-1.85, ev1=0, SetCurrent=12, MaxCurrent=24)
+    state = send()
+    assert state["allowed"] == 24 and state["permitted"]
+    assert state["phases"][0]["house"] == 0
+    assert not writes()
+    # Net AC-out can be below branch draw. The other feeder still limits us.
+    state = send(1, out1=-2, grid1=26, ev1=12)
+    assert state["allowed"] == 10
+    assert writes() == [("SetCurrent", 10)]
+    assert send(1, ev1=-1)["reason"] == "Invalid EV meter current on L1"
+    assert writes()[-1] == ("StartStop", 0)

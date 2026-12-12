@@ -1467,32 +1467,49 @@ async function refreshPlan() {
 }
 
 // Vehicle tab — a read-only mirror of the Tesla/vehicle0/* MQTT topics (no API cost).
-function evcsBalancePanel(balance) {
-  const age = balance ? Date.now() / 1000 - Number(balance.timestamp) : NaN;
-  const fresh = Number.isFinite(age) && age >= -5 && age < 8;
-  const label = "EVCS load balancing";
-  if (!fresh) return `<div class="metric evcs-balance"><div class="label">${label}</div><div class="muted">Waiting for live controller data</div></div>`;
-  const mode = balance.enabled ? "Active" : "Disabled · estimate only";
-  const reason = escapeHtml(balance.reason || "");
-  const heading = `<div class="label">${label} · ${mode}</div>`;
-  if (!Array.isArray(balance.phases) || balance.phases.length !== 3) {
-    return `<div class="metric evcs-balance">${heading}<div>${reason}</div></div>`;
+function evcsReason(live, drawing) {
+  const b = live.evcs_balance;
+  const age = Date.now() / 1000 - Number(b?.timestamp);
+  if (!Number.isFinite(age) || age < -5 || age >= 8) return "Load balancing status unavailable";
+  if (!b.enabled) return drawing ? "Charging · load balancing off" : "Idle · load balancing off";
+  const phase = [1, 2, 3].includes(b.limiting) ? ` on L${b.limiting}` : "";
+  switch (b.reason) {
+    case "Below minimum current": return `Too little capacity${phase} to charge`;
+    case "Limited by household load":
+      return `House load${phase} limits charging to ${b.allowed} A`;
+    case "Available if charging starts": return "Idle · waiting for a charge request";
+    case "Capacity available":
+      if (!drawing) return "Charger ready · no current draw";
+      return b.setpoint < b.allowed ? "Charging below available capacity" : "House load allows full current";
+    case "Verifying current limit":
+    case "Waiting for current readback": return "Adjusting charging current";
+    case "Waiting for stable capacity and authorization": return "Waiting to resume charging";
+    case "Reduction unconfirmed": return "Current reduction unconfirmed";
+    case "Waiting for pause confirmation": return "Pausing charging";
+    case "Phase telemetry unavailable":
+    case "Waiting for complete GX telemetry": return "Waiting for house meter data";
+    default: return b.reason || "Checking available capacity";
   }
-  const amps = n => Number(n).toFixed(1);
-  const allowed = Number(balance.allowed);
-  const rows = balance.phases.map((p, index) => {
-    const tight = index + 1 === balance.limiting;
-    return `<tr${tight ? ' class="evcs-tight"' : ""}><th>L${index + 1}</th>
-      <td>${amps(p.grid)}</td><td>${amps(p.out)}</td><td>${amps(p.ev)}</td>
-      <td>${amps(p.house)}</td><td>${amps(p.available)}</td></tr>`;
-  }).join("");
-  const worst = balance.phases[balance.limiting - 1];
-  return `<div class="metric evcs-balance">${heading}
-    <div class="value">${allowed} A <small>per phase · ≈ ${(allowed * 0.69).toFixed(1)} kW available at 3 × 230 V</small></div>
-    <div>${reason} · EVCS setpoint ${amps(balance.setpoint)} A</div>
-    <table aria-label="Phase currents in amps"><thead><tr><th>A</th><th>Grid</th><th>AC-out</th><th>EV</th><th>House</th><th>Free</th></tr></thead><tbody>${rows}</tbody></table>
-    <div class="muted">Tightest phase L${Number(balance.limiting)} · ${escapeHtml(worst?.path || "")}. Free = ${Number(balance.limit)} A − higher of grid or AC-out, excluding EV draw. Charger range ${Number(balance.minimum)}–${Number(balance.maximum)} A.</div>
-  </div>`;
+}
+
+// Keep the meter independent of partial controller reports. Only change text
+// nodes whose displayed values changed, preserving layout across MQTT events.
+function renderEvcsBalance(live) {
+  const amps = [live.ev_l1_a, live.ev_l2_a, live.ev_l3_a];
+  const complete = amps.every(a => Number.isFinite(a) && a >= 0);
+  const stale = live.connected === false || live.ev_phase_age_s >= 45;
+  const update = (id, value) => {
+    const node = document.getElementById(id);
+    if (node && node.textContent !== value) node.textContent = value;
+  };
+  if (complete) {
+    amps.forEach((value, i) => update(`evcs-l${i + 1}`, `${value.toFixed(1)} A`));
+  }
+  const hasReading = document.getElementById("evcs-l1")?.textContent?.endsWith(" A");
+  const reason = !complete || stale
+    ? (hasReading ? "Last reading · meter data unavailable" : "Waiting for the EV meter")
+    : evcsReason(live, amps.some(a => a >= 0.5));
+  update("evcs-reason", reason);
 }
 
 function renderVehicle() {
@@ -1519,7 +1536,7 @@ function renderVehicle() {
   card("Charge limit", pct(L.veh_soc_limit));
   card("Status", L.veh_charging_status);
   card("Plugged in", L.veh_plugged_status);
-  card("Charge current", amps(L.veh_amps));
+  renderEvcsBalance(L);
   card("PV surplus", amps(L.veh_surplus_amps));
   card("ETA to limit", (bool(L.veh_is_charging) && has(L.veh_eta) && L.veh_eta !== "N/A") ? L.veh_eta : null);
   // is_home stays unpublished in telemetry mode until the car streams its first Location
@@ -1528,14 +1545,17 @@ function renderVehicle() {
   card("At home", has(L.veh_is_home) ? yesno(L.veh_is_home) : (has(L.veh_soc) ? "Unknown" : null));
   card("Supercharging", yesno(L.veh_is_supercharging));
   card("Updated", L.veh_last_update);
-  if (L.evcs_balance) cards.push(evcsBalancePanel(L.evcs_balance));
 
   const telemetryWarning = telemetryDisconnected && telemetryActivityExpected
     ? `<div class="banner vehicle-telemetry-warning" role="status">Vehicle telemetry disconnected during apparent charging. Live confirmation may be out of date; Refresh data will use one budget-guarded Fleet API read.</div>`
     : "";
-  box.innerHTML = cards.length
+  const markup = cards.length
     ? `${telemetryWarning}<div class="metrics-grid">${cards.join("")}</div>`
     : `${telemetryWarning}<span class="muted">waiting for vehicle status…</span>`;
+  if (box._vehicleMarkup !== markup) {
+    box.innerHTML = markup;
+    box._vehicleMarkup = markup;
+  }
   const title = document.querySelector("#tab-vehicle h3");
   if (title && has(L.veh_name)) title.textContent = L.veh_name;
   renderEvChargeControl();
