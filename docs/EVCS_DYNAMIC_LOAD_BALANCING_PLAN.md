@@ -2,11 +2,15 @@
 
 ## First iteration · December 2026
 
-The Vehicle panel shows measured ABB current for L1, L2 and L3 and a short
-reason for the charging limit. It keeps the last readings visible during gaps
-and labels stale meter data. Enable **Balance EVCS phase loads** in Configuration
+The Vehicle tab’s EVCS Load Balancer shows available amps per phase, the limiting
+source, the EVCS setpoint and maximum, and household demand on the tightest
+phase. Free current reflects the tighter of grid and AC-out before charger
+limits and whole-amp rounding. Measured ABB currents show actual delivery.
+The panel keeps the last readings visible during gaps and labels stale meter
+data. Enable **Balance EVCS phase loads** in Configuration
 (`EVCS_LOAD_BALANCING_ENABLED=True`) after checking the phase mapping. The
-setting defaults off and requires a restart. With balancing off, the existing charge controller still handles ordinary starts.
+setting defaults off and requires a restart. With balancing off, the existing
+charge controller still handles ordinary starts.
 
 The installation has 3 × 25 A service and the charger behind inverter AC-out.
 The operational target is 24 A on **each** phase. The EVCS maximum is read

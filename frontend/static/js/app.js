@@ -1467,49 +1467,52 @@ async function refreshPlan() {
 }
 
 // Vehicle tab — a read-only mirror of the Tesla/vehicle0/* MQTT topics (no API cost).
-function evcsReason(live, drawing) {
-  const b = live.evcs_balance;
-  const age = Date.now() / 1000 - Number(b?.timestamp);
-  if (!Number.isFinite(age) || age < -5 || age >= 8) return "Load balancing status unavailable";
-  if (!b.enabled) return drawing ? "Charging · load balancing off" : "Idle · load balancing off";
-  const phase = [1, 2, 3].includes(b.limiting) ? ` on L${b.limiting}` : "";
-  switch (b.reason) {
-    case "Below minimum current": return `Too little capacity${phase} to charge`;
-    case "Limited by household load":
-      return `House load${phase} limits charging to ${b.allowed} A`;
-    case "Available if charging starts": return "Idle · waiting for a charge request";
-    case "Capacity available":
-      if (!drawing) return "Charger ready · no current draw";
-      return b.setpoint < b.allowed ? "Charging below available capacity" : "House load allows full current";
-    case "Verifying current limit":
-    case "Waiting for current readback": return "Adjusting charging current";
-    case "Waiting for stable capacity and authorization": return "Waiting to resume charging";
-    case "Reduction unconfirmed": return "Current reduction unconfirmed";
-    case "Waiting for pause confirmation": return "Pausing charging";
-    case "Phase telemetry unavailable":
-    case "Waiting for complete GX telemetry": return "Waiting for house meter data";
-    default: return b.reason || "Checking available capacity";
+function evcsReason(b, phase) {
+  if (b.allowed === 0) return `Below ${b.minimum} A minimum`;
+  if (phase.available < b.maximum) {
+    return `${phase.path === "Grid" ? "Grid" : "House"} load on L${b.limiting}`;
   }
+  if (b.evcs_max <= b.limit && b.evcs_max <= b.configured_max) return "EVCS maximum";
+  if (b.configured_max < b.limit) return "Configured EV limit";
+  return b.maximum === b.limit ? "Site limit" : "EV current limit";
 }
 
-// Keep the meter independent of partial controller reports. Only change text
-// nodes whose displayed values changed, preserving layout across MQTT events.
+// The measured draw, station setpoint and available capacity are independent.
+// Preserve the last complete values during partial updates and flag stale data.
 function renderEvcsBalance(live) {
-  const amps = [live.ev_l1_a, live.ev_l2_a, live.ev_l3_a];
-  const complete = amps.every(a => Number.isFinite(a) && a >= 0);
-  const stale = live.connected === false || live.ev_phase_age_s >= 45;
   const update = (id, value) => {
     const node = document.getElementById(id);
     if (node && node.textContent !== value) node.textContent = value;
   };
+  const amps = [live.ev_l1_a, live.ev_l2_a, live.ev_l3_a];
+  const complete = amps.every(a => Number.isFinite(a) && a >= 0);
   if (complete) {
     amps.forEach((value, i) => update(`evcs-l${i + 1}`, `${value.toFixed(1)} A`));
   }
-  const hasReading = document.getElementById("evcs-l1")?.textContent?.endsWith(" A");
-  const reason = !complete || stale
-    ? (hasReading ? "Last reading · meter data unavailable" : "Waiting for the EV meter")
-    : evcsReason(live, amps.some(a => a >= 0.5));
-  update("evcs-reason", reason);
+  const b = live.evcs_balance;
+  const age = Date.now() / 1000 - Number(b?.timestamp);
+  const phase = b?.phases?.[b.limiting - 1];
+  if (live.connected === false || !phase || !Number.isFinite(age) || age < -5 || age >= 8) {
+    const previous = document.getElementById("evcs-available")?.textContent?.endsWith(" A");
+    update("evcs-reason", previous ? "Last capacity · awaiting live data" : "Waiting for live capacity");
+    return;
+  }
+  update("evcs-available", `${b.allowed} A`);
+  update("evcs-source", evcsReason(b, phase));
+  update("evcs-setting", `${b.setpoint} A`);
+  update("evcs-max", Number.isFinite(b.evcs_max) ? `Max ${b.evcs_max} A` : `Limit ${b.maximum} A`);
+  update("evcs-house-label", `House on L${b.limiting}`);
+  update("evcs-house", `${phase.house.toFixed(1)} A`);
+  const path = phase.path === "Grid" ? "Grid" : "Site";
+  update("evcs-free", `${path} · ${phase.available.toFixed(1)} A free of ${b.limit} A`);
+
+  let status = b.reason;
+  if (!complete || live.ev_phase_age_s >= 45) status = "Last draw · meter data unavailable";
+  else if (!b.enabled) status = "Balancing off · estimate only";
+  else if (b.reason === "Below minimum current") status = "Paused · insufficient capacity";
+  else if (b.reason === "Available if charging starts") status = "Idle";
+  else if (b.permitted) status = amps.some(a => a >= 0.5) ? "Charging" : "Ready";
+  update("evcs-reason", status);
 }
 
 function renderVehicle() {

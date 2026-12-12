@@ -718,14 +718,22 @@ main { padding: 12px 16px 80px; max-width: 1100px; margin: 0 auto; }
 .btn-toggle[data-ai-override].active { background: #fca5a5; border-color: #fca5a5; color: #2b0b0b; }
 .banner { padding: 10px 12px; border-radius: 8px; background: #3a2a12; border: 1px solid #6b4e1f; color: #f5d99b; margin-bottom: 12px; }
 
-#tab-vehicle .evcs-balance { display: flex; align-items: center; gap: 18px; font-size: 13px; }
-.evcs-phases { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; color: var(--muted); }
-.evcs-phases span { white-space: nowrap; }
-.evcs-phases strong { display: inline-block; min-width: 6ch; color: var(--text); font-size: 17px; font-variant-numeric: tabular-nums; }
-#evcs-reason { line-height: 1.4; }
+#tab-vehicle .evcs-balance { font-size: 13px; font-variant-numeric: tabular-nums; }
+.evcs-heading, .evcs-footer, .evcs-phases { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.evcs-heading strong { font-size: 15px; }
+.evcs-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 8px 0; }
+.evcs-summary strong { display: block; font-size: 20px; }
+#evcs-available { color: var(--accent); }
+.evcs-footer { border-top: 1px solid var(--line); padding-top: 6px; }
+.evcs-phases { color: var(--muted); white-space: nowrap; }
+.evcs-phases strong { display: inline-block; min-width: 5.5ch; color: var(--text); }
 @media (max-width: 760px) {
-  #tab-vehicle .evcs-balance { display: block; }
-  .evcs-phases { gap: 4px; font-size: 12px; }
-  .evcs-phases strong { font-size: 15px; }
-  #evcs-reason { margin-top: 4px; min-height: 2.8em; }
+  #tab-vehicle .evcs-balance { font-size: 12px; }
+  .evcs-heading strong { font-size: 14px; }
+  .evcs-summary { display: block; }
+  .evcs-summary > div { display: grid; grid-template-columns: 1.15fr .65fr 1.3fr; align-items: center; gap: 4px; min-height: 36px; }
+  .evcs-summary strong { font-size: 15px; white-space: nowrap; }
+  .evcs-footer { display: block; }
+  .evcs-phases { gap: 4px; }
+  #evcs-reason { margin-top: 4px; min-height: 2.9em; }
 }

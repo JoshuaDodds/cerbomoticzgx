@@ -53,6 +53,7 @@ def capacity(values, cap=LIMIT):
         raise ValueError("Incompatible EVCS limits")
     allowed = min(maximum, math.floor(rows[worst]["available"]))
     return dict(phases=rows, limiting=worst + 1, minimum=minimum, maximum=maximum,
+                evcs_max=values["MaxCurrent"], configured_max=cap,
                 allowed=allowed if allowed >= minimum else 0)
 
 
