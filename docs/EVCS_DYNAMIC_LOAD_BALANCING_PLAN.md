@@ -18,8 +18,11 @@ circuit, cable, or pass-through path.
 ## Calculation and control
 
 A dedicated MQTT client watches these N/ paths under the configured portal.
-It refreshes quiet paths with targeted R/ requests every two seconds. It ignores
-retained startup samples and clears observations on disconnect.
+It subscribes without issuing read requests. The existing service keepalive
+refreshes quiet GX values every 30 seconds. Retained startup samples are
+ignored and disconnect clears observations. Startup logs the configured mode
+once. Routine diagnostics stay on the Vehicle panel, with command changes
+and failures in the logs.
 
 | Source | Path |
 | --- | --- |
@@ -49,8 +52,9 @@ sustained-power setting. Momentary headroom does not rewrite future slots.
   preserves the job and Grid assist. Explicit Stop retains priority.
 - Missing or invalid data blocks increases. After startup hydration, unavailable
   measurements or lost source status request a pause when MQTT is reachable.
-  A recent MQTT response can still be cached upstream. A six-second reception
-  timeout cannot guarantee physical sensor freshness.
+  Each of the grid and AC-out streams must deliver a phase event within six
+  seconds. Unchanged individual values expire after 45 seconds, allowing one
+  ordinary GX refresh plus jitter. MQTT arrival cannot prove sensor freshness.
 
 ## Restart and limitations
 

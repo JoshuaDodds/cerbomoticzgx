@@ -174,3 +174,76 @@ def test_explicit_stop_counters_pending_enable(monkeypatch):
     send(1, StartStop=0)
     send(30)
     assert writes()[-1] == ("StartStop", 0)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_log_once_at_start_and_keep_refresh_details_on_dashboard(monkeypatch, caplog, enabled):
+    bal, send, writes, clock = setup_meter(monkeypatch, StartStop=0, SetCurrent=12)
+    bal.enabled = enabled
+    monkeypatch.setattr(lb.threading, "Thread", Mock())
+    caplog.set_level("INFO")
+    bal.start("test")
+    # Drive real worker iterations through partial hydration and idle refresh.
+    steps = iter(["grid1", "ev1", "complete", "done"])
+
+    def tick(timeout):
+        clock.now += 1
+        step = next(steps)
+        if step == "done":
+            bal.closed = True
+        elif step == "complete":
+            send()
+        else:
+            bal.samples[step] = (0, clock.now)
+
+    monkeypatch.setattr(bal.wake, "wait", tick)
+    bal._run()
+    reports = [json.loads(c.args[1]) for c in bal.client.publish.call_args_list
+               if c.args[0] == lb.STATUS]
+    assert len(reports) == 3 and reports[0]["reason"] != reports[-1]["reason"]
+    assert reports[-1]["allowed"] == 16
+    assert not writes()
+    assert caplog.messages == [
+        f"EvCharger [EVCS]: load balancing {'enabled' if enabled else 'disabled'}."
+    ]
+
+
+def test_log_only_new_current_requests(monkeypatch, caplog):
+    bal, send, writes, clock = setup_meter(monkeypatch, SetCurrent=12, out2=15)
+    caplog.set_level("INFO")
+    send()
+    send(2)  # Unconfirmed request retried without another info line.
+    send(1, SetCurrent=9, ev2=9, out2=18)
+    send(11)
+    bal.permit()
+    assert writes() == [("SetCurrent", 9), ("SetCurrent", 9), ("SetCurrent", 10)]
+    assert len(caplog.messages) == 2
+    assert "12 to 9 A" in caplog.messages[0]
+    assert "9 to 10 A" in caplog.messages[1]
+
+
+def test_change_only_topics_survive_quiet_interval_without_polling(monkeypatch):
+    bal, send, writes, clock = setup_meter(monkeypatch, SetCurrent=12)
+    send()
+    for elapsed in range(1, lb.REFRESH_TIMEOUT + 1):
+        clock.now += 1
+        for key in ("grid1", "out2"):
+            bal._message(None, None, SimpleNamespace(
+                topic="N/site/" + lb.PATHS[key], retain=False, payload=b'{"value":3}'))
+        state = bal._evaluate(clock.now)
+        if elapsed < lb.REFRESH_TIMEOUT:
+            assert state["permitted"]
+            assert not writes()
+    assert not state["permitted"]
+    assert writes() == [("StartStop", 0)]
+    assert not any(c.args[0].startswith("R/") for c in bal.client.publish.call_args_list)
+
+
+@pytest.mark.parametrize("live_key", ["out1", "grid2"])
+def test_one_live_stream_cannot_mask_another_failing(monkeypatch, live_key):
+    bal, send, writes, clock = setup_meter(monkeypatch, SetCurrent=12)
+    send()
+    clock.now += lb.PHASE_TIMEOUT
+    bal.samples[live_key] = (2, clock.now)
+    assert not bal.permit()
+    assert writes() == [("StartStop", 0)]

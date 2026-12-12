@@ -10,10 +10,15 @@ import paho.mqtt.client as mqtt
 LIMIT = 24
 MINIMUM = 6
 FALLBACK = 12
-FRESH = 6
+# GX sends changes plus a full refresh on the existing 30 s service keepalive.
+# Allow quiet values to span a refresh, but detect loss of the phase stream fast.
+REFRESH_TIMEOUT = 45
+PHASE_TIMEOUT = 6
+ACK_TIMEOUT = 6
 DWELL = 10
 STATUS = "Cerbomoticzgx/evcs/balance"
 EVCS = "evcharger/40/"
+PHASE_STREAMS = tuple(tuple(f"{kind}{i}" for i in range(1, 4)) for kind in ("grid", "out"))
 PATHS = {
     **{f"{kind}{i}": path.format(i) for kind, path in (
         ("grid", "system/0/Ac/Grid/L{}/Current"),
@@ -63,8 +68,8 @@ class Balancer:
         self.connected = False
         self.pending = {}
         self.startup = True
-        self.recheck = self.report = self.rise = self.over = self.boot = None
-        self.reason = ""
+        self.hydrated = False
+        self.report = self.rise = self.over = self.boot = None
         self.ready_since = None
         self.ceiling = min(FALLBACK, cap)
 
@@ -75,6 +80,8 @@ class Balancer:
         self.client.connect_async(host, 1883, keepalive=15)
         self.client.loop_start()
         threading.Thread(target=self._run, name="evcs-balance", daemon=True).start()
+        logging.info("EvCharger [EVCS]: load balancing %s.",
+                     "enabled" if self.enabled else "disabled")
 
     def _connect(self, client, userdata, flags, rc):
         if rc:
@@ -82,9 +89,10 @@ class Balancer:
         client.subscribe([(topic, 0) for topic in self.topics])
         with self.lock:
             self.boot = time.monotonic()
+            self.hydrated = False
             self.startup = True
             self.connected = True
-            self.recheck = None
+            self.report = None
         self.wake.set()
 
     def _disconnect(self, client, userdata, rc):
@@ -118,36 +126,50 @@ class Balancer:
         # QoS 0 avoids replaying an old enable/increase after reconnect.
         previous = self.pending.get(key)
         if previous and previous[0] == value:
-            retry = 2 if now - previous[2] < FRESH else 15
+            retry = 2 if now - previous[2] < ACK_TIMEOUT else 15
             if now - previous[1] < retry:
                 return
         since = previous[2] if previous and previous[0] == value else now
         self.pending[key] = (value, now, since)
-        if previous is None or value != previous[0]:
-            logging.info("EVCS balance requested %s=%s", key, value)
         msg = self.client.publish(f"W/{self.portal}/{EVCS}{key}",
                                   json.dumps({"value": value}), qos=0, retain=False)
         if msg.rc:
             logging.warning("EVCS write failed for %s (rc=%s)", key, msg.rc)
+        elif previous is None or value != previous[0]:
+            if key == "SetCurrent":
+                logging.info("EvCharger [EVCS]: requested current change from %g to %g A per phase.",
+                             self.samples[key][0], value)
+            elif key == "StartStop":
+                logging.info("EvCharger [EVCS]: requested charging %s.",
+                             "enable" if value else "pause")
+            elif key == "Mode":
+                logging.info("EvCharger [EVCS]: requested Manual mode.")
         return msg
+
+    def _phase_deadline(self):
+        """Both grid and AC-out must still be sending phase measurements."""
+        return min(max((self.samples[k][1] for k in stream if k in self.samples),
+                       default=self.boot) for stream in PHASE_STREAMS) + PHASE_TIMEOUT
+
+    def _observations(self, now):
+        """Keep unchanged values across a normal GX refresh interval."""
+        return {k: v for k, (v, stamp) in self.samples.items()
+                if 0 <= now - stamp < REFRESH_TIMEOUT}
 
     def _evaluate(self, now, authorize=False):
         """Called under lock. Only a synchronous, current authorization can enable."""
-        values = {k: v for k, (v, stamp) in self.samples.items() if 0 <= now - stamp <= FRESH}
-        state = dict(enabled=self.enabled, limit=LIMIT, setpoint=values.get("SetCurrent"),
+        state = dict(enabled=self.enabled, limit=LIMIT,
                      permitted=False, timestamp=time.time())
         if not self.connected or self.closed:
             return dict(state, reason="Controller offline")
-        if self.recheck is None or now - self.recheck >= 2:
-            self.recheck = now
-            for key, path in PATHS.items():
-                if key not in self.samples or now - self.samples[key][1] >= 1:
-                    self.client.publish(f"R/{self.portal}/{path}", "")
-        active = values.get("StartStop") == 1
+        values = self._observations(now)
+        state["setpoint"] = values.get("SetCurrent")
         try:
-            missing = PATHS.keys() - values.keys()
-            if missing:
-                raise ValueError("Waiting for fresh " + ", ".join(sorted(missing)))
+            if now >= self._phase_deadline():
+                raise ValueError("Phase telemetry unavailable")
+            if PATHS.keys() - values.keys():
+                raise ValueError("Waiting for complete GX telemetry")
+            self.hydrated = True
             if any(values[k] != 1 for k in ("grid_up", "meter_up", "charger_up")):
                 raise ValueError("Grid, EV meter or charger disconnected")
             if values["StartStop"] not in (0, 1) or not 0 <= values["SetCurrent"] <= 32:
@@ -155,11 +177,17 @@ class Balancer:
             state.update(capacity(values, self.cap))
         except ValueError as exc:
             self.rise = self.ready_since = None
-            if (self.enabled and (not missing or now - self.boot >= FRESH)
+            hydrating = (
+                not self.hydrated and now - self.boot < REFRESH_TIMEOUT
+                and now < self._phase_deadline()
+                and not any(values.get(k) == 0 for k in ("grid_up", "meter_up", "charger_up"))
+            )
+            if (self.enabled and not hydrating
                     and (values.get("StartStop") != 0 or "StartStop" in self.pending)):
                 self._write("StartStop", 0, now)
             return dict(state, reason=str(exc))
 
+        active = values["StartStop"] == 1
         self.ceiling = state["maximum"]
         target = state["allowed"]
         current = values["SetCurrent"]
@@ -187,8 +215,8 @@ class Balancer:
         else:
             self.over = None
         pending = self.pending.get("SetCurrent")
-        failed = (pending and now - pending[2] >= FRESH and current > target)
-        if not target or failed or (self.over is not None and now - self.over >= FRESH):
+        failed = (pending and now - pending[2] >= ACK_TIMEOUT and current > target)
+        if not target or failed or (self.over is not None and now - self.over >= ACK_TIMEOUT):
             self.rise = self.ready_since = None
             if failed and not active:
                 self.pending.pop("SetCurrent", None)
@@ -215,7 +243,7 @@ class Balancer:
             self.rise = now
             return dict(state, reason="Verifying current limit")
         if pending:
-            if now - pending[2] >= FRESH:
+            if now - pending[2] >= ACK_TIMEOUT:
                 self.pending.pop("SetCurrent")
                 self.rise = now
             return dict(state, reason="Waiting for current readback")
@@ -243,18 +271,24 @@ class Balancer:
             return self._evaluate(time.monotonic(), authorize=True)["permitted"]
 
     def _run(self):
+        timeout = None
         while True:
-            self.wake.wait(0.5)
+            # New observations wake us immediately. Timeouts only supervise
+            # silence, command delivery and dashboard liveness, never read GX.
+            self.wake.wait(timeout)
             self.wake.clear()
             with self.lock:
                 if self.closed:
                     return
                 now = time.monotonic()
+                timeout = None
+                if self.connected:
+                    timeout = 1 if self.pending or self.over is not None else 5
+                    remaining = self._phase_deadline() - now
+                    if remaining > 0:
+                        timeout = min(timeout, remaining)
                 try:
                     state = self._evaluate(now)
-                    if state["reason"] != self.reason:
-                        self.reason = state["reason"]
-                        logging.info("EVCS balance: %s", self.reason)
                     if self.connected and (self.report is None or now - self.report >= 1):
                         self.client.publish(STATUS, json.dumps(state), retain=False)
                         self.report = now
@@ -273,8 +307,10 @@ class Balancer:
             self.wake.set()
             if self.enabled and self.connected:
                 now = time.monotonic()
-                state = {k: v for k, (v, t) in self.samples.items() if now - t <= FRESH}
                 try:
+                    state = self._observations(now)
+                    if now >= self._phase_deadline():
+                        raise ValueError
                     if self.pending.get("StartStop", (None,))[0] == 1:
                         raise ValueError
                     if any(state[k] != 1 for k in ("grid_up", "meter_up", "charger_up")):
