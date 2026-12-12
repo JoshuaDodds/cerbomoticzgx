@@ -9,6 +9,7 @@ import pytz
 import threading
 from pathlib import Path
 
+from lib import evcs_balance
 from lib.config_retrieval import retrieve_setting
 from lib.constants import logging
 from lib.tesla_api import TeslaApi
@@ -371,8 +372,10 @@ class EvCharger:
             # Do not put it behind Fleet freshness: a disabled EVCS can leave
             # the sleeping car unavailable throughout an otherwise valid block.
             charge_due = self._charge_recovery_due()
-            if charge_due and self._vehicle_commandable():
-                self._ensure_evcs_enabled()
+            if charge_due and self._vehicle_commandable() and not self.tesla.is_full:
+                if self._ensure_evcs_enabled() is False and not refresh_requested:
+                    self._reschedule(2.0)
+                    return
 
             # Status refreshes do not pre-wake for start/stop commands. Command
             # delivery now gets a free command-first attempt, a passive retry,
@@ -633,6 +636,9 @@ class EvCharger:
         supply power in Manual mode rather than apply a competing PV schedule.
         Observed state remains independent of requested state.
         """
+        balance = evcs_balance.controller
+        if balance is not None and balance.enabled:
+            return balance.permit()
         from lib.constants import systemId0
         if not systemId0:
             return
@@ -1724,6 +1730,8 @@ class EvCharger:
         # meter proves the car is still drawing. The robust stop path performs its own bounded
         # wake/retry and confirms against local power flow.
         if self._intent_off_edge:
+            if evcs_balance.controller is not None:
+                evcs_balance.controller.cancel_enable()
             if getattr(self, "_fresh_stop_request", False):
                 self._stop_attempt_count = 0
                 self._stop_escalated = False
@@ -1782,8 +1790,9 @@ class EvCharger:
 
         authorized_mode = self._authorized_charge_mode(smart)
         self._last_authorized_mode = authorized_mode
-        if authorized_mode is not None:
-            self._ensure_evcs_enabled()
+        if authorized_mode is not None and not t.is_full:
+            if self._manual_stop_requested() or self._ensure_evcs_enabled() is False:
+                return False
         charging_now = self._charging_now()
         controller_session = bool(
             self._charge_mode == "surplus"
@@ -2081,7 +2090,11 @@ class EvCharger:
     @staticmethod
     def _smart_installation_ceiling() -> float:
         configured = max(0.0, _num(retrieve_setting("EV_CHARGER_MAX_AMPS"), 0.0))
-        return min(configured if configured > 0 else 25.0, 25.0)
+        ceiling = min(configured if configured > 0 else 25.0, 25.0)
+        balance = evcs_balance.controller
+        if balance is not None and balance.enabled:
+            ceiling = min(ceiling, balance.ceiling)
+        return ceiling
 
     def _surplus_target_amps(self) -> int:
         """Return the safe, currently available PV-surplus current request.

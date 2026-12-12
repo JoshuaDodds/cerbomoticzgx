@@ -194,6 +194,7 @@ class MqttLive:
             "veh_is_charging": "Tesla/vehicle0/is_charging",
             "veh_is_supercharging": "Tesla/vehicle0/is_supercharging",
             "veh_eta": "Tesla/vehicle0/time_until_full",
+            "evcs_balance": "Cerbomoticzgx/evcs/balance",
             "veh_amps": "Tesla/vehicle0/charging_amps",
             "veh_surplus_amps": "Tesla/vehicle0/solar/surplus_amps",
             "veh_last_update": "Tesla/vehicle0/last_update_at",
@@ -518,6 +519,9 @@ class MqttLive:
         # Tesla vehicle status (read-only mirror of the MQTT bus; no Fleet API cost).
         out["veh_soc"] = _num("veh_soc")
         out["veh_soc_limit"] = _num("veh_soc_limit")
+        balance = vals.get("evcs_balance")
+        if isinstance(balance, dict):
+            out["evcs_balance"] = balance
         out["veh_amps"] = _num("veh_amps")                 # measured charge current (A)
         out["veh_surplus_amps"] = _num("veh_surplus_amps")
         out["veh_name"] = vals.get("veh_name")

@@ -1,8 +1,10 @@
 import json
+import signal
 import threading
 import time
 import asyncio
 
+from lib import evcs_balance
 from lib.helpers.startup_helpers import restore_and_publish, apply_energy_broker_logic
 from lib.constants import logging
 from lib.config_retrieval import retrieve_setting
@@ -120,6 +122,12 @@ def sync_tasks_start():
 
 def shutdown():
     logging.info("main(): Cleaning up and exiting...")
+
+    if evcs_balance.controller is not None:
+        try:
+            evcs_balance.controller.close()
+        except (RuntimeError, ValueError, OSError) as exc:
+            logging.error("EVCS exit limit could not be confirmed: %s", exc)
 
     if retrieve_setting('VICTRON_OPTIMIZED_CHARGING') == '1':
         restore_default_battery_max_voltage()
@@ -251,7 +259,13 @@ def post_startup():
     logging.info(f"post_startup() actions complete. v{retrieve_setting('VERSION')} Initialization complete.")
 
 
+def _terminate(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit
+
+
 def main():
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         init()
 
@@ -260,6 +274,14 @@ def main():
         _start_tesla_telemetry_bridge()
 
         _restore_control_state()
+
+        if ACTIVE_MODULES[0]['sync'].get('ev_charge_controller'):
+            from lib.constants import systemId0, mosquittoEndpoint
+            if systemId0 and mosquittoEndpoint:
+                evcs_balance.controller = evcs_balance.Balancer(
+                    systemId0, is_truthy(retrieve_setting("EVCS_LOAD_BALANCING_ENABLED")),
+                    EvCharger._smart_installation_ceiling())
+                evcs_balance.controller.start(mosquittoEndpoint)
 
         # start sync tasks
         sync_tasks_start()
@@ -271,7 +293,7 @@ def main():
 
         elif ACTIVE_MODULES[0]['async']['mqtt_client'] and ACTIVE_MODULES[0]['async']['tibber_api']:
             mqtt_loop = asyncio.new_event_loop()
-            mqtt_thread = threading.Thread(target=mqtt_client, args=(mqtt_loop,))
+            mqtt_thread = threading.Thread(target=mqtt_client, args=(mqtt_loop,), daemon=True)
             mqtt_thread.start()
 
         if ACTIVE_MODULES[0]['async']['tibber_api']:
@@ -301,6 +323,9 @@ def main():
                 backoff = min(backoff * 2.0, 60.0)
 
     except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         shutdown()
 
 

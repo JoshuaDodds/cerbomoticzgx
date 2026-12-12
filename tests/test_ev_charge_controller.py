@@ -4276,3 +4276,33 @@ def test_restart_cleanup_preserves_user_owned_grid_assist(monkeypatch):
     assert state['grid_charging_enabled'] is True
     assert state['ai_grid_assist'] == 'on'
     assert calls == []
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_evcs_capacity_veto_survives_charge_recovery(monkeypatch, manual):
+    from unittest.mock import Mock
+    _smart_settings(monkeypatch)
+    now = datetime.now(timezone.utc)
+    state = FakeState(ev_charge_requested=manual, grid_charging_enabled=manual)
+    tesla = FakeTesla()
+    c = _charger(monkeypatch, tesla, state=state, surplus_amps=0)
+    c._smart_plan = _smart_plan(now)
+    c._smart_job = {"status": "active"}
+    balancer = Mock(enabled=True, ceiling=21)
+    balancer.permit.return_value = False
+    monkeypatch.setattr(ecc.evcs_balance, "controller", balancer)
+    monkeypatch.setattr(c, "_refresh_smart_plan", lambda: None)
+    monkeypatch.setattr(c, "_reschedule", lambda delay: None)
+    monkeypatch.setattr(c, "dynamic_load_reservation_adjustment", lambda: None)
+    c.main()
+    assert balancer.permit.called
+    assert c._control_charging(now) is False
+    assert "start" not in tesla.calls
+    assert state["grid_charging_enabled"] == manual
+    assert state["ev_charge_requested"] == manual
+    assert c._smart_job["status"] == "active"
+    assert c._smart_installation_ceiling() == 21
+    balancer.permit.reset_mock()
+    c._intent_off_edge = True
+    c._control_charging(now)
+    balancer.permit.assert_not_called()

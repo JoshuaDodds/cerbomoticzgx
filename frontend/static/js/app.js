@@ -1467,6 +1467,34 @@ async function refreshPlan() {
 }
 
 // Vehicle tab — a read-only mirror of the Tesla/vehicle0/* MQTT topics (no API cost).
+function evcsBalancePanel(balance) {
+  const age = balance ? Date.now() / 1000 - Number(balance.timestamp) : NaN;
+  const fresh = Number.isFinite(age) && age >= -5 && age < 8;
+  const label = "EVCS load balancing";
+  if (!fresh) return `<div class="metric evcs-balance"><div class="label">${label}</div><div class="muted">Waiting for live controller data</div></div>`;
+  const mode = balance.enabled ? "Active" : "Disabled · estimate only";
+  const reason = escapeHtml(balance.reason || "");
+  const heading = `<div class="label">${label} · ${mode}</div>`;
+  if (!Array.isArray(balance.phases) || balance.phases.length !== 3) {
+    return `<div class="metric evcs-balance">${heading}<div>${reason}</div></div>`;
+  }
+  const amps = n => Number(n).toFixed(1);
+  const allowed = Number(balance.allowed);
+  const rows = balance.phases.map((p, index) => {
+    const tight = index + 1 === balance.limiting;
+    return `<tr${tight ? ' class="evcs-tight"' : ""}><th>L${index + 1}</th>
+      <td>${amps(p.grid)}</td><td>${amps(p.out)}</td><td>${amps(p.ev)}</td>
+      <td>${amps(p.house)}</td><td>${amps(p.available)}</td></tr>`;
+  }).join("");
+  const worst = balance.phases[balance.limiting - 1];
+  return `<div class="metric evcs-balance">${heading}
+    <div class="value">${allowed} A <small>per phase · ≈ ${(allowed * 0.69).toFixed(1)} kW available at 3 × 230 V</small></div>
+    <div>${reason} · EVCS setpoint ${amps(balance.setpoint)} A</div>
+    <table aria-label="Phase currents in amps"><thead><tr><th>A</th><th>Grid</th><th>AC-out</th><th>EV</th><th>House</th><th>Free</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="muted">Tightest phase L${Number(balance.limiting)} · ${escapeHtml(worst?.path || "")}. Free = ${Number(balance.limit)} A − higher of grid or AC-out, excluding EV draw. Charger range ${Number(balance.minimum)}–${Number(balance.maximum)} A.</div>
+  </div>`;
+}
+
 function renderVehicle() {
   const box = document.getElementById("vehicle");
   if (!box) return;
@@ -1500,6 +1528,7 @@ function renderVehicle() {
   card("At home", has(L.veh_is_home) ? yesno(L.veh_is_home) : (has(L.veh_soc) ? "Unknown" : null));
   card("Supercharging", yesno(L.veh_is_supercharging));
   card("Updated", L.veh_last_update);
+  if (L.evcs_balance) cards.push(evcsBalancePanel(L.evcs_balance));
 
   const telemetryWarning = telemetryDisconnected && telemetryActivityExpected
     ? `<div class="banner vehicle-telemetry-warning" role="status">Vehicle telemetry disconnected during apparent charging. Live confirmation may be out of date; Refresh data will use one budget-guarded Fleet API read.</div>`
@@ -2983,7 +3012,7 @@ const EV_CHARGE_DECISION_TEXT = {
   grid_command_cooldown: "Grid assist is on; waiting for the command cooldown before retrying the vehicle.",
   grid_confirmation_pending: "Grid assist is on; waiting for vehicle telemetry to confirm the current request.",
   grid_confirmed_waiting_for_delivery: "Grid assist is on; current is confirmed, but the charger has not delivered power yet.",
-  grid_delivery_limited: "Grid assist is on; local delivery is limited by Maxem or site capacity.",
+  grid_delivery_limited: "Grid assist is on; local delivery is limited by the charger or site capacity.",
   starting_scheduled: "A smart block or protected PV surplus authorizes charging; waiting for charger delivery.",
   waiting_authorization: "Start is pending: Grid assist is off, no active smart charge block applies, and protected PV surplus is unavailable. Enable Grid assist for an immediate grid-backed charge.",
 };

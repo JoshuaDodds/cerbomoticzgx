@@ -58,13 +58,12 @@ a Domoticz server via its REST API for monitoring and historic tracking
   configured full-rate request, bounded by the configured kW and per-phase ceilings, then confirm the pushed
   requested-current state within 60 seconds and continue guarded reconciliation while the
   explicit override remains active. Actual EVCS delivery is observed
-  but never used to fight Maxem throttling; Maxem's transient
+  without fighting local load reductions. Transient
   `ChargeCurrentRequestMax` availability also does not rewrite the durable plan target.
 - **Deadline-aware EV smart charging** (off by default): create one target-SoC/ready-by job on
   the Vehicle tab, preview a plain-language daily charge plan, then optionally
   apply it through budget-gated Tesla Fleet commands. A deterministic onboard Tesla schedule
-  protects the latest safe start, while Maxem remains authoritative for instantaneous 25 A/phase
-  overload throttling. Planned EV energy is added explicitly to both Summer and Winter ESS plans;
+  protects the latest safe start. The optional EVCS balancer limits charging locally. Planned EV energy is added explicitly to both Summer and Winter ESS plans;
   by default the home battery is not discharged into the car. Jobs longer than 48 hours make
   gentle daily progress, but forecast solar may advance that progress when its lost export value
   is cheaper than the later planned energy it replaces. Forecast PV is reserved for the home
@@ -77,7 +76,7 @@ a Domoticz server via its REST API for monitoring and historic tracking
   `ChargeLimitSoc` confirms it; confirmed values are not resent. Current/start requests likewise
   remain visibly `at_risk` and continue guarded reconciliation while their intent is active,
   while owned schedule mutations remain bounded. EVCS delivery is observed for actual power flow
-  but never used to fight Maxem throttling. Every Tesla write records a concise
+  but never used to fight local throttling. Every Tesla write records a concise
   `EvCharger [Tesla API]` sent/result line, with pushed confirmation logged separately. A command
   rejected because the vehicle buses are asleep gets a 10-second passive grace and one command
   retry before the controller spends an explicit wake; after that wake, command delivery waits
@@ -94,7 +93,7 @@ a Domoticz server via its REST API for monitoring and historic tracking
   replaces the application-owned Tesla schedule and verifies a configured-ceiling start. The
   same visible window is installed in Tesla, with only its end rounded upward to minute
   precision; multi-window plans show their separate continuous deadline fallback explicitly.
-  Once accepted delivery rises above 5 A, the controller releases current regulation to Maxem
+  Once accepted delivery rises above 5 A, the controller leaves local current regulation to the charger
   rather than repeatedly asserting the configured ceiling. The same handoff occurs
   when a command was locally blocked/rejected but a newer EVCS sample proves the
   requested full-rate ramp happened anyway. On startup, an ordinary authorized
@@ -193,7 +192,7 @@ Note: The name of this project is a nod to both Victron Energy & the Domoticz pr
   - `ESS_ADAPTIVE_POLICY_ENABLED=False`: Summer-only attended-validation gate. When enabled, Trading, PV-first self-sufficiency and Green conservation are compared through the same continuous-horizon production optimizer. Trading must beat the best conservative candidate by `ESS_ADAPTIVE_TRADE_MIN_BENEFIT_EUR` plus the configured fraction of learned forecast risk; the raw error is bounded by `ESS_ADAPTIVE_FORECAST_RISK_MAX_EUR`, and common forecast error is not charged a second time after lifecycle/arbitrage risk. The selected policy replans every optimizer cycle, while all three are re-scored every `ESS_ADAPTIVE_FULL_EVALUATION_INTERVAL_MIN` (default 60), when Tibber extends/corrects the price horizon, or after a material load/PV, SoC or EV-block change. This bounds compute without keeping a stale strategy or using a coarser, energy-inventing SoC lattice. Strategy dwell/switch-margin settings prevent flapping. `ESS_ADAPTIVE_UNKNOWN_HORIZON_HOURS` caps both protected continuation and terminal energy credit, using the trailing time-of-day load rate instead of diluting overnight need with daytime PV. `ESS_ADAPTIVE_POLICY_STATE_PATH` persists selection/evaluation state across restarts. This does not affect the separate Winter engine.
   - `APPLIANCE_OPTIMIZATION_ENABLED=False`: Enable lower-cost appliance start deferral in either Summer or Winter Mode when `HOME_CONNECT_APPLIANCE_SCHEDULING` is enabled. The Home Connect setting remains the master switch, while preferred dishwasher-program enforcement remains active in either season whenever that master switch is enabled. A non-preferred dishwasher run is aborted unconditionally, allowed to return to `Ready`, and then replaced with the preferred program; transient door/remote-start flags do not gate that workflow. Changing this setting requests a supervised restart.
   - `EV_SMART_CHARGE_ENABLED=False` / `EV_SMART_CHARGE_APPLY=False`: separate plan and control gates for one target-SoC/ready-by EV job. Enable planning first and validate the Vehicle-tab schedule before enabling Fleet commands.
-  - `EV_CHARGER_MAX_KW` is the requested power ceiling; `EV_EXPECTED_DELIVERY_KW` is the conservative sustained rate used to calculate feasibility/latest-safe-start when Maxem or taper reduces delivery. `EV_CHARGER_MAX_AMPS` accepts 1–25 A/phase (decimal values are floored to Tesla's whole-amp command) and is the durable command ceiling. Fleet Telemetry is read-only: `ChargeCurrentRequest` confirms the sent command, while the last valid change-driven `ChargeCurrentRequestMax` is used only as a conservative live-PV cap. Maxem availability never rewrites grid/smart-plan targets.
+  - `EV_CHARGER_MAX_KW` is the requested power ceiling; `EV_EXPECTED_DELIVERY_KW` is the conservative sustained rate used to calculate feasibility/latest-safe-start when load balancing or taper reduces delivery. `EV_CHARGER_MAX_AMPS` accepts 1–25 A/phase (decimal values are floored to Tesla's whole-amp command) and is the durable command ceiling. Fleet Telemetry is read-only: `ChargeCurrentRequest` confirms the sent command, while the last valid change-driven `ChargeCurrentRequestMax` is used only as a conservative live-PV cap. Transient availability never rewrites grid/smart-plan targets.
     Per-slot EV energy is further capped to forecast grid headroom after house load/PV, so a 16 kW request is never modelled as 16 kW on top of other site demand.
     Once a selected block begins it remains committed through quarter-hour replans. Grid/mixed blocks send the full configured current ceiling and represent a partial final energy allocation as a shorter full-rate interval. Command acceptance is not treated as physical success: current requires a newer matching Fleet signal, while charge start requires a newer Fleet charging edge or local ABB delivery; missing acknowledgement receives guarded retries during the active block. Retained normalized `Tesla/vehicle0/*` state survives application restarts; raw `telemetry/<VIN>/v/*` nulls are receiver-owned change-driven signals and are never rewritten by this service.
   - `EV_CHARGE_BLOCK_START_PENALTY_EUR` is a small virtual optimization penalty per charging block, preventing needless start/stop cycles for tiny price differences without changing the reported electricity cost.
@@ -292,4 +291,4 @@ Copyright 2022, 2023, 2024, 2025, 2026 Joshua Dodds - All Rights Reserved.
 
 - **16 November 2026 Fleet budget carry-forward:** The standard 300-command daily cap can expand using unspent credit accrued over completed UTC days, counting streaming costs. With default settings it tops out at 1,300 commands; aggregate ordinary request spend stays at $2/day and the all-in monthly estimate at $9.75. Custom command caps remain fixed. Safety-critical Stop retains its bypass. Local estimates depend on reconciled usage and are not a guarantee of the portal invoice.
 
-- **Future EV load balancing:** [Implementation plan](docs/EVCS_DYNAMIC_LOAD_BALANCING_PLAN.md) specifies phase-aware headroom control, a single EVCS actuator owner, freshness/watchdog requirements, and staged validation for `feature/evcs-dynamic-load-balancing`. The current observed EVCS maximum and requested current are 16 A; dynamic balancing is not implemented by this plan.
+- **December 2026 EVCS load balancing** — The Vehicle panel shows per-phase grid, AC-out, ABB EV draw, remaining capacity and the limiting phase. After verifying the [installation and commissioning steps](docs/EVCS_DYNAMIC_LOAD_BALANCING_PLAN.md), enable **Balance EVCS phase loads** (`EVCS_LOAD_BALANCING_ENABLED=True`, default off, restart required). Charging follows the lowest allowance across the 24 A site target per phase, the live charger maximum and the configured EV ceiling. Orderly exit requests up to 12 A or a pause. A crash or broken connection can leave the last setpoint applied.

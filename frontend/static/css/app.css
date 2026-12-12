@@ -717,3 +717,8 @@ main { padding: 12px 16px 80px; max-width: 1100px; margin: 0 auto; }
 .btn-toggle.active { background: var(--retain); color: #06121f; border-color: var(--retain); }
 .btn-toggle[data-ai-override].active { background: #fca5a5; border-color: #fca5a5; color: #2b0b0b; }
 .banner { padding: 10px 12px; border-radius: 8px; background: #3a2a12; border: 1px solid #6b4e1f; color: #f5d99b; margin-bottom: 12px; }
+
+#tab-vehicle .evcs-balance { grid-column: 1 / -1; font-size: 13px; overflow-x: auto; }
+.evcs-balance table { width: 100%; max-width: 640px; margin: 6px 0; font-variant-numeric: tabular-nums; }
+.evcs-balance td, .evcs-balance th { padding: 3px; text-align: right; }
+.evcs-balance .evcs-tight { color: var(--accent); font-weight: 600; }
