@@ -1411,3 +1411,10 @@ def test_update_vehicle_status_throttles_after_asleep(monkeypatch):
     assert api._asleep is True
     api.update_vehicle_status()          # immediately after: asleep interval not elapsed -> no read
     assert calls["n"] == 1
+
+
+def test_complete_start_reply_is_distinct_from_charging_and_failure():
+    api = _bare_api(_Budget(allow=True), lambda *args, **kwargs: _Resp(
+        200, {"response": {"result": False, "reason": "complete"}}))
+    api._on_charge_started = lambda: pytest.fail("Complete is not a new start")
+    assert api.start_charge_robust() == "complete"

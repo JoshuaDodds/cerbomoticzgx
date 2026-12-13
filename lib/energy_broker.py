@@ -2309,6 +2309,10 @@ def _apply_ev_smart_charge_to_forecast(
         voltage = voltage if 180.0 <= voltage <= 260.0 else 230.0
         configured_amps = min(
             25.0, max(1.0, _get_float_setting("EV_CHARGER_MAX_AMPS", 25.0)))
+        from lib import evcs_balance
+        balance = evcs_balance.controller
+        if balance is not None and balance.enabled:
+            configured_amps = min(configured_amps, balance.ceiling)
         electrical_ceiling_kw = phases * voltage * configured_amps / 1000.0
         requested_ceiling_kw = min(
             _get_float_setting("EV_CHARGER_MAX_KW", 16.0),

@@ -1467,6 +1467,54 @@ async function refreshPlan() {
 }
 
 // Vehicle tab — a read-only mirror of the Tesla/vehicle0/* MQTT topics (no API cost).
+function evcsReason(b, phase) {
+  if (b.allowed === 0) return `Below ${b.minimum} A minimum`;
+  if (phase.available < b.maximum) {
+    return `${phase.path === "Grid" ? "Grid" : "House"} load on L${b.limiting}`;
+  }
+  if (b.evcs_max <= b.limit && b.evcs_max <= b.configured_max) return "EVCS maximum";
+  if (b.configured_max < b.limit) return "Configured EV limit";
+  return b.maximum === b.limit ? "Site limit" : "EV current limit";
+}
+
+// The measured draw, station setpoint and available capacity are independent.
+// Preserve the last complete values during partial updates and flag stale data.
+function renderEvcsBalance(live) {
+  const update = (id, value) => {
+    const node = document.getElementById(id);
+    if (node && node.textContent !== value) node.textContent = value;
+  };
+  const amps = [live.ev_l1_a, live.ev_l2_a, live.ev_l3_a];
+  const complete = amps.every(a => Number.isFinite(a) && a >= 0);
+  if (complete) {
+    amps.forEach((value, i) => update(`evcs-l${i + 1}`, `${value.toFixed(1)} A`));
+  }
+  const b = live.evcs_balance;
+  const age = Date.now() / 1000 - Number(b?.timestamp);
+  const phase = b?.phases?.[b.limiting - 1];
+  if (live.connected === false || !phase || !Number.isFinite(age) || age < -5 || age >= 8) {
+    const previous = document.getElementById("evcs-available")?.textContent?.endsWith(" A");
+    update("evcs-reason", previous ? "Last capacity · awaiting live data" : "Waiting for live capacity");
+    return;
+  }
+  update("evcs-available", `${b.allowed} A`);
+  update("evcs-source", evcsReason(b, phase));
+  update("evcs-setting", `${b.setpoint} A`);
+  update("evcs-max", Number.isFinite(b.evcs_max) ? `Max ${b.evcs_max} A` : `Limit ${b.maximum} A`);
+  update("evcs-house-label", `House on L${b.limiting}`);
+  update("evcs-house", `${phase.house.toFixed(1)} A`);
+  const path = phase.path === "Grid" ? "Grid" : "Site";
+  update("evcs-free", `${path} · ${phase.available.toFixed(1)} A free of ${b.limit} A`);
+
+  let status = b.reason;
+  if (!complete || live.ev_phase_age_s >= 45) status = "Last draw · meter data unavailable";
+  else if (!b.enabled) status = "Balancing off · estimate only";
+  else if (b.reason === "Below minimum current") status = "Paused · insufficient capacity";
+  else if (b.reason === "Available if charging starts") status = "Idle";
+  else if (b.permitted) status = amps.some(a => a >= 0.5) ? "Charging" : "Ready";
+  update("evcs-reason", status);
+}
+
 function renderVehicle() {
   const box = document.getElementById("vehicle");
   if (!box) return;
@@ -1491,7 +1539,7 @@ function renderVehicle() {
   card("Charge limit", pct(L.veh_soc_limit));
   card("Status", L.veh_charging_status);
   card("Plugged in", L.veh_plugged_status);
-  card("Charge current", amps(L.veh_amps));
+  renderEvcsBalance(L);
   card("PV surplus", amps(L.veh_surplus_amps));
   card("ETA to limit", (bool(L.veh_is_charging) && has(L.veh_eta) && L.veh_eta !== "N/A") ? L.veh_eta : null);
   // is_home stays unpublished in telemetry mode until the car streams its first Location
@@ -1504,9 +1552,13 @@ function renderVehicle() {
   const telemetryWarning = telemetryDisconnected && telemetryActivityExpected
     ? `<div class="banner vehicle-telemetry-warning" role="status">Vehicle telemetry disconnected during apparent charging. Live confirmation may be out of date; Refresh data will use one budget-guarded Fleet API read.</div>`
     : "";
-  box.innerHTML = cards.length
+  const markup = cards.length
     ? `${telemetryWarning}<div class="metrics-grid">${cards.join("")}</div>`
     : `${telemetryWarning}<span class="muted">waiting for vehicle status…</span>`;
+  if (box._vehicleMarkup !== markup) {
+    box.innerHTML = markup;
+    box._vehicleMarkup = markup;
+  }
   const title = document.querySelector("#tab-vehicle h3");
   if (title && has(L.veh_name)) title.textContent = L.veh_name;
   renderEvChargeControl();
@@ -1655,8 +1707,11 @@ function evSmartDailyPlan(data) {
     pendingEnergy > 0 ? `${pendingEnergy.toFixed(1)} kWh source pending` : null,
   ].filter(Boolean).join(", ");
   const policy = "Solar surplus is used when it costs less than the energy it replaces; low-cost grid covers the remaining deadline need.";
+  const scheduleNote = plan.tesla_schedule
+    ? "When available, the exact Tesla app schedule is shown below."
+    : "These blocks run under live control.";
   introText.textContent = strategy
-    ? `${totalEnergy == null ? "Energy is" : `${totalEnergy.toFixed(1)} kWh`} planned over ${days.length} days. ${policy}${sourceSummary ? ` Current forecast: ${sourceSummary}.` : ""} Future days update as prices and solar forecasts arrive. These blocks run under live control; the exact Tesla app schedule is shown below.`
+    ? `${totalEnergy == null ? "Energy is" : `${totalEnergy.toFixed(1)} kWh`} planned over ${days.length} days. ${policy}${sourceSummary ? ` Current forecast: ${sourceSummary}.` : ""} Future days update as prices and solar forecasts arrive. ${scheduleNote}`
     : `${totalEnergy == null ? "Charging is" : `${totalEnergy.toFixed(1)} kWh`} scheduled in the best available windows before ${new Date(job.ready_by).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false})}. ${policy}${sourceSummary ? ` Current forecast: ${sourceSummary}.` : ""}`;
   intro.appendChild(introTitle);
   intro.appendChild(introText);
@@ -1790,6 +1845,7 @@ function renderEvSmartCharge(data) {
     readyDate.value = parts.date;
     evSmartPopulateTimeOptions(readyTime, parts.time);
   }
+  updateLocalTargetNotice(targetInput);
   const saveButton = document.getElementById("ev-smart-save");
   if (saveButton && !saveButton.disabled) saveButton.textContent = job ? "Update plan" : "Plan charge";
 
@@ -2983,7 +3039,7 @@ const EV_CHARGE_DECISION_TEXT = {
   grid_command_cooldown: "Grid assist is on; waiting for the command cooldown before retrying the vehicle.",
   grid_confirmation_pending: "Grid assist is on; waiting for vehicle telemetry to confirm the current request.",
   grid_confirmed_waiting_for_delivery: "Grid assist is on; current is confirmed, but the charger has not delivered power yet.",
-  grid_delivery_limited: "Grid assist is on; local delivery is limited by Maxem or site capacity.",
+  grid_delivery_limited: "Grid assist is on; local delivery is limited by the charger or site capacity.",
   starting_scheduled: "A smart block or protected PV surplus authorizes charging; waiting for charger delivery.",
   waiting_authorization: "Start is pending: Grid assist is off, no active smart charge block applies, and protected PV surplus is unavailable. Enable Grid assist for an immediate grid-backed charge.",
 };
@@ -3159,8 +3215,14 @@ document.querySelectorAll("[data-vehicle-refresh]").forEach((btn) => {
   });
 });
 
+function updateLocalTargetNotice(input) {
+  const notice = document.getElementById("ev-smart-local-target");
+  if (notice) notice.hidden = !(Number(input?.value) > 0 && Number(input.value) < 50);
+}
+
 const evSmartForm = document.getElementById("ev-smart-charge-form");
 if (evSmartForm) {
+  evSmartForm.addEventListener("input", () => updateLocalTargetNotice(document.getElementById("ev-smart-target-soc")));
   evSmartForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const target = document.getElementById("ev-smart-target-soc");

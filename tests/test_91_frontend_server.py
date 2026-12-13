@@ -496,12 +496,12 @@ def test_ev_smart_charge_put_validates_and_saves_one_job(monkeypatch):
 
     response = server.app.test_client().put(
         "/api/ev/smart-charge",
-        json={"target_soc": 80, "ready_by": "2099-07-21T10:00:00+02:00"},
+        json={"target_soc": 35, "ready_by": "2099-07-21T10:00:00+02:00"},
     )
 
     assert response.status_code == 200
-    assert response.get_json()["job"]["target_soc"] == 80
-    assert calls == [{"target_soc": 80, "ready_by": "2099-07-21T10:00:00+02:00"}]
+    assert response.get_json()["job"]["target_soc"] == 35
+    assert calls == [{"target_soc": 35, "ready_by": "2099-07-21T10:00:00+02:00"}]
 
 
 def test_ev_smart_charge_put_rejects_invalid_target_or_naive_deadline(monkeypatch):
@@ -519,15 +519,15 @@ def test_ev_smart_charge_put_rejects_invalid_target_or_naive_deadline(monkeypatc
         "/api/ev/smart-charge",
         json={"target_soc": 80.5, "ready_by": "2099-07-21T10:00:00+02:00"},
     )
-    below_tesla_limit = client.put(
+    below_minimum = client.put(
         "/api/ev/smart-charge",
-        json={"target_soc": 49, "ready_by": "2099-07-21T10:00:00+02:00"},
+        json={"target_soc": 0, "ready_by": "2099-07-21T10:00:00+02:00"},
     )
 
     assert target.status_code == 400
     assert deadline.status_code == 400
     assert fractional.status_code == 400
-    assert below_tesla_limit.status_code == 400
+    assert below_minimum.status_code == 400
 
 
 def test_ev_smart_charge_delete_and_actions_delegate_to_control_module(monkeypatch):

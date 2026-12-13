@@ -50,7 +50,7 @@ def test_powerflow_ev_card_uses_per_phase_current_like_vehicle_tab():
     assert "evTotalAmps" not in powerflow
     assert "ev <= EV_IDLE_POWER_W" in powerflow
     assert "evPhaseAmps * evPhases" not in powerflow
-    assert 'card("Charge current", amps(L.veh_amps))' in app
+    assert "live.ev_l1_a, live.ev_l2_a, live.ev_l3_a" in app
 
 
 def test_mobile_powerflow_battery_card_budgets_height_for_all_bms_rows():
@@ -149,7 +149,8 @@ def test_hvac_dashboard_uses_capability_driven_compact_controls():
     assert "unit.cloud_connected === false" in js
     assert 'status = "Offline"' in js
     assert 'status = "Error"' in js
-    assert 'status = "Warning"' in js
+    assert 'status = health.warning ? "Warning" : "Caution"' in js
+    assert 'class="hvac-health-details"' in js
     assert "controlEnabled && unit.cloud_connected !== false" in js
     assert "data-hvac-temp-step" in js
     assert "temperatureSpec(unit)" in js

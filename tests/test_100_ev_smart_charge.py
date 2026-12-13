@@ -90,7 +90,7 @@ def test_one_active_job_is_replaced_and_can_be_cleared(tmp_path):
     assert load_job(path=path) is None
 
 
-@pytest.mark.parametrize("current,target", [(-1, 80), (101, 80), (20, 49), (20, 101)])
+@pytest.mark.parametrize("current,target", [(-1, 80), (101, 80), (20, 0), (20, 101)])
 def test_soc_values_are_validated(current, target):
     now = datetime(2026, 7, 20, 20, tzinfo=timezone.utc)
     with pytest.raises(ValueError, match="SoC"):
@@ -1060,3 +1060,30 @@ def test_plan_snapshot_round_trips_atomically_and_corruption_is_ignored(tmp_path
     assert load_plan_snapshot(path=path) == plan
     path.write_text("broken", encoding="utf-8")
     assert load_plan_snapshot(path=path) is None
+
+
+def test_local_goal_plans_only_requested_energy_without_onboard_schedule():
+    now = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
+    plan = plan_charge(
+        _job(now, current=22, target=30, ready_hours=5),
+        _slots(now, [0.10, 0.10, 0.40, 0.40]), now=now,
+        usable_capacity_kwh=100, charge_efficiency=1,
+        requested_ceiling_kw=16, completion_buffer_minutes=0)
+    assert plan["target_soc"] == 30
+    assert plan["required_ac_kwh"] == 8
+    assert plan["slots"][-1]["soc_end"] == 30
+    assert plan["tesla_schedule"] is None
+
+
+def test_replan_five_minutes_into_active_quarter_preserves_continuity():
+    boundary = datetime(2026, 12, 12, 13, tzinfo=timezone.utc)
+    job = _job(boundary, current=27, target=40, ready_hours=3)
+    plan = plan_charge(job, _slots(boundary, [0.35] * 8),
+                       now=boundary + timedelta(minutes=5, seconds=3),
+                       usable_capacity_kwh=100, charge_efficiency=1,
+                       requested_ceiling_kw=14.301, completion_buffer_minutes=0,
+                       committed_slot_starts=[boundary, boundary + timedelta(minutes=15)])
+    first, second = plan["slots"][:2]
+    assert first["start"] == boundary.isoformat()
+    assert first["end"] == second["start"] == (boundary + timedelta(minutes=15)).isoformat()
+    assert first["energy_kwh"] == pytest.approx(14.301 * 597 / 3600, abs=1e-6)

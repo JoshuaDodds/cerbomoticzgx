@@ -214,6 +214,26 @@
                     title="Force an on-demand status check now (healthy Fleet Telemetry is free; a disconnected or stale stream uses one budget-capped Fleet API read and may wake the car)">Refresh data</button>
           </div>
           <div id="vehicle"><span class="muted">waiting for vehicle status…</span></div>
+          <section class="metric evcs-balance" aria-labelledby="evcs-title">
+            <div class="evcs-heading"><strong id="evcs-title">EVCS Load Balancer</strong><span class="muted">Amps per phase</span></div>
+            <div class="evcs-summary">
+              <div><span class="label">Available to charge</span>
+                <strong id="evcs-available">—</strong><span id="evcs-source" class="muted"></span></div>
+              <div><span class="label">EVCS setpoint</span>
+                <strong id="evcs-setting">—</strong><span id="evcs-max" class="muted"></span></div>
+              <div><span class="label" id="evcs-house-label">House load</span>
+                <strong id="evcs-house">—</strong><span id="evcs-free" class="muted"></span></div>
+            </div>
+            <div class="evcs-footer">
+              <div class="evcs-phases">
+                <span class="muted">Draw</span>
+                <span>L1 <strong id="evcs-l1">—</strong></span>
+                <span>L2 <strong id="evcs-l2">—</strong></span>
+                <span>L3 <strong id="evcs-l3">—</strong></span>
+              </div>
+              <div id="evcs-reason" class="muted">Waiting for live data</div>
+            </div>
+          </section>
           <!-- <p class="cfg-note">Live status mirrored from the MQTT bus — read-only, no Tesla API cost.
             The controller only contacts the car when it needs to act (see the Tesla cost controls).
             <strong>Refresh data</strong> forces an on-demand status check now. Healthy Fleet
@@ -250,7 +270,7 @@
               <span>Target SoC</span>
               <span class="ev-smart-input-with-unit">
                 <input id="ev-smart-target-soc" name="target_soc" type="number"
-                       min="50" max="100" step="1" value="80" inputmode="numeric" required>
+                       min="1" max="100" step="1" value="80" inputmode="numeric" required>
                 <span>%</span>
               </span>
             </label>
@@ -265,6 +285,7 @@
             </fieldset>
             <button id="ev-smart-save" type="submit" class="btn">Plan charge</button>
           </form>
+          <div id="ev-smart-local-target" class="muted" hidden>Below 50%, the service sends Stop when it sees your target. Tesla is set to 50%. Delayed or missing telemetry can cause overshoot. No onboard schedule is installed.</div>
           <div id="ev-smart-message" class="ev-smart-message muted" aria-live="polite"></div>
           <div id="ev-smart-summary"></div>
           <div id="ev-smart-plan" class="ev-smart-plan" aria-label="Daily EV charge plan"></div>
