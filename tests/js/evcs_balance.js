@@ -46,3 +46,9 @@ assert.equal(read("l1"), "9.8 A");
 b.timestamp -= 30;
 assert.match(render(), /Last capacity/);
 assert.equal(read("available"), "9 A");
+
+vm.runInContext('updateLocalTargetNotice({value: "35"})', context);
+const notice = vm.runInContext('document.getElementById("ev-smart-local-target")', context);
+assert.equal(notice.hidden, false);
+vm.runInContext('updateLocalTargetNotice({value: "50"})', context);
+assert.equal(notice.hidden, true);

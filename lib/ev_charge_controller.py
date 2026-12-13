@@ -67,7 +67,7 @@ SMART_COMMAND_ACK_TIMEOUT_S = 60
 # visible at-risk threshold while continuing guarded reconciliation.
 SMART_COMMAND_MAX_ATTEMPTS = 3
 # Current uses this value as its visible at-risk threshold. It may continue
-# guarded retries while explicit intent remains active; Maxem still owns delivery.
+# guarded retries while explicit intent remains active; the EVCS still owns delivery.
 SMART_CURRENT_MAX_ATTEMPTS = 2
 # Tesla normally begins charging as soon as a cable is inserted. This window
 # classifies that edge for diagnostics; both plug-autostart and Tesla-app starts
@@ -437,6 +437,7 @@ class EvCharger:
 
             self.tesla.update_vehicle_status(force=force, allow_wake=wake)
             if (telemetry_unavailable and self._charge_obligation_pending()
+                    and not self._smart_plan_context().get("terminal")
                     and not safety_action
                     and time.time() - _num(getattr(self.tesla, "last_update_ts", 0), 0) > 300):
                 self._report_manual_charge_decision(telemetry_wait=True)
@@ -521,7 +522,7 @@ class EvCharger:
                 "command_cooldown": "Grid assist is on; waiting for the command cooldown before retrying the vehicle.",
                 "confirmation_pending": "Grid assist is on; waiting for vehicle telemetry to confirm the current request.",
                 "confirmed_waiting_for_delivery": "Grid assist is on; current is confirmed, but the charger has not delivered power yet.",
-                "delivery_limited": "Grid assist is on; local delivery is limited by Maxem or site capacity.",
+                "delivery_limited": "Grid assist is on; local delivery is limited by the EVCS or site capacity.",
             }
             code = f"grid_{current_status}" if current_status in grid_messages else "starting_grid"
             message = grid_messages.get(current_status, (
@@ -701,7 +702,7 @@ class EvCharger:
         if (
             not job_id
             or not math.isfinite(target_soc)
-            or not 50 <= target_soc <= 100
+            or not 1 <= target_soc <= 100
             or abs(target_soc - round(target_soc)) > 0.001
             or deadline is None
             or deadline.timestamp() <= now_dt.timestamp()
@@ -723,6 +724,7 @@ class EvCharger:
                 "target_soc", (context.get("job") or {}).get("target_soc")),
             0.0,
         )))
+        target = max(50, target)
         pending = getattr(self, "_smart_limit_pending", None)
         if isinstance(pending, dict):
             return True
@@ -815,6 +817,12 @@ class EvCharger:
         deadline = self._parse_plan_time(plan.get("ready_by") or job.get("ready_by"))
         target_soc = _num(plan.get("target_soc", job.get("target_soc")), math.nan)
         vehicle_soc = _num(getattr(self.tesla, "vehicle_soc", None), math.nan)
+        local_target = 1 <= target_soc < 50
+        if local_target:
+            # The early EVCS authorization check precedes the Tesla cache refresh.
+            pushed = _num(self._pushed_state_value("tesla_soc"), math.nan)
+            if 0 <= pushed <= 100:
+                vehicle_soc = pushed
         run_now = str(
             job.get("execution_mode")
             or plan.get("execution_mode")
@@ -836,11 +844,20 @@ class EvCharger:
             "vehicle_soc_setpoint",
             "charge_limit_update_ts",
         )
+        # Scheduled jobs also receive Complete with a fractional SOC below
+        # the vehicle limit. A replan must not move the job creation time.
+        job_start = run_now_requested if run_now else self._parse_plan_time(
+            (durable or {}).get("updated_at") or job.get("updated_at")
+            or (durable or {}).get("created_at") or job.get("created_at"))
+        command_complete = getattr(self, "_smart_complete_command", None)
+        completion_at = detailed_state_updated_at if detailed_state == "complete" else 0
+        if command_complete and command_complete[0] == job.get("id"):
+            completion_at = max(completion_at, command_complete[1])
         tesla_target_complete = bool(
-            run_now
-            and run_now_requested is not None
-            and detailed_state == "complete"
-            and detailed_state_updated_at >= run_now_requested.timestamp()
+            job_start is not None
+            and job_start.timestamp() <= completion_at <= now_dt.timestamp() + 5
+            and (run_now or (job_status == "active" and reconcile_status is None
+                             and vehicle_soc >= target_soc - 1))
             and math.isfinite(target_soc)
             and math.isfinite(observed_limit)
             and int(round(observed_limit)) == int(round(target_soc))
@@ -850,7 +867,7 @@ class EvCharger:
             or (
                 math.isfinite(target_soc)
                 and math.isfinite(vehicle_soc)
-                and vehicle_soc + 0.05 >= target_soc
+                and vehicle_soc >= target_soc - (0 if local_target else 0.05)
             )
         )
         deadline_elapsed = (
@@ -888,6 +905,8 @@ class EvCharger:
             "paused": job_status == "paused" or plan_status == "paused",
             "terminal": terminal_status is not None,
             "terminal_status": terminal_status,
+            "tesla_target_complete": tesla_target_complete,
+            "local_target_reached": local_target and target_reached and reconcile_status is None,
             "reconcile_status": reconcile_status,
             "reconcile_reason": reconcile_reason,
             "actionable": actionable,
@@ -1433,6 +1452,12 @@ class EvCharger:
 
     def _surplus_available(self) -> bool:
         """Exportable PV surplus exists (sun up, house battery at/above target, >= min amps)."""
+        # A completed local target must not immediately hand the same plug
+        # session to surplus charging, which would run on to Tesla's 50%.
+        stopped_at = _num(self.global_state.get("ev_local_target_stopped_at"))
+        if (stopped_at > 0 and not self._intent_on() and not getattr(self, "_smart_job", None)
+                and _num(self.global_state.get("tesla_plugged_transition_ts")) <= stopped_at):
+            return False
         return (self.is_the_sun_shining()
                 and _num(self.ess_soc) >= self.minimum_ess_soc
                 and _num(self.surplus_amps) >= SURPLUS_MIN_AMPS)
@@ -1561,6 +1586,15 @@ class EvCharger:
         self.global_state.set("ev_grid_charge_target_amps", target)
         self._grid_current_state_cache = snapshot
 
+    def _evcs_delivering(self, already_requested: bool) -> bool:
+        """Local delivery settles a grid bootstrap without claiming a Tesla amp ACK."""
+        balance = evcs_balance.controller
+        if balance is None or not balance.enabled or self._local_charger_draw() is not True:
+            return False
+        # A solar-to-grid transition can still need its initial full-rate
+        # request. During grid delivery the EVCS may itself be limiting amps.
+        return already_requested or _num(self.charging_amps) > 5
+
     def _grid_current_ack(self, target: int, now_ts: float) -> tuple[str, bool]:
         """Confirm one grid-current request from pushed Tesla state, with one retry."""
         observed, observed_at = self._smart_observation(
@@ -1597,17 +1631,13 @@ class EvCharger:
             self._last_commanded_amps = target
             return "confirmed", False
         if getattr(self, "_grid_current_signature", None) == target:
-            # Once this session was confirmed, do not turn Maxem's later
+            # Once this session was confirmed, do not turn the EVCS's later
             # availability adjustment into a continuous command fight.
             return "confirmed", False
         if isinstance(pending, dict):
             sent_at = _num(pending.get("sent_at"), 0.0)
-            # A newer mismatching request can be Maxem reducing currently
-            # available current. Give Tesla the full acknowledgement window;
-            # never turn that live edge into an immediate command fight. Keep
-            # retrying once per acknowledgement interval while the explicit
-            # request remains active: this is a commanded ceiling, whereas a
-            # later Maxem reduction of delivered current remains authoritative.
+            # Without confirmed delivery or a matching Fleet observation,
+            # keep the normal recovery interval for an active grid request.
             due = now_ts - sent_at >= SMART_COMMAND_ACK_TIMEOUT_S
             return ("retry_due" if due else "pending"), due
         return "required", True
@@ -1627,7 +1657,7 @@ class EvCharger:
         }
 
     def _observe_grid_delivery(self, target: int, now_ts: float) -> str:
-        """Classify ABB delivery without using it to resend or fight Maxem."""
+        """Classify ABB delivery without using it to resend or fight the EVCS."""
         if target <= 5 or not self._charging_now():
             return "confirmed"
         if _num(self.charging_amps) > 5.0:
@@ -1640,7 +1670,7 @@ class EvCharger:
         if not getattr(self, "_grid_delivery_warning_logged", False):
             logging.warning(
                 "EvCharger: grid charge requested %d A and Tesla confirmed the request, "
-                "but local delivery remains %.1f A; treating this as Maxem/site limiting "
+                "but local delivery remains %.1f A; treating this as EVCS/site limiting "
                 "and not resending the Fleet command.",
                 target, _num(self.charging_amps),
             )
@@ -1648,12 +1678,21 @@ class EvCharger:
         return "delivery_limited"
 
     def _control_manual_grid_charge(self, now: datetime.datetime) -> bool:
-        """Set full grid current once, verify via telemetry, retry once, then start."""
+        """Start grid charging and release ongoing delivery to the local station."""
         target = self._grid_target_amps()
         now_ts = now.timestamp()
         if target <= 0:
             self._set_grid_current_state("invalid_target", target)
             return False
+        previous = getattr(self, "_grid_current_state_cache", None)
+        requested = bool(getattr(self, "_grid_current_pending", None)
+                         or getattr(self, "_grid_current_signature", None)
+                         or previous and previous[0] == "delivery_confirmed")
+        if self._evcs_delivering(requested):
+            self._grid_current_pending = None
+            self._grid_current_warning_logged = False
+            self._set_grid_current_state("delivery_confirmed", target)
+            return True
         status, should_command = self._grid_current_ack(target, now_ts)
         accepted_now = False
         if should_command and self._cooldown_ok():
@@ -1756,6 +1795,13 @@ class EvCharger:
                 self._manual_stop_active = False
             return False
 
+        # Stop at a local goal before any slower schedule or limit commands.
+        if (smart.get("local_target_reached") and self._smart_apply()
+                and self._vehicle_commandable() and not self._manual_grid_override_on()):
+            if evcs_balance.controller is not None:
+                evcs_balance.controller.cancel_enable()
+            return self._control_smart_charging(smart)
+
         # A GUI-created job owns its charge-limit lifecycle immediately and independently of
         # optimizer output, fallback-schedule representability, and home/plug state. The normal
         # controller tick is at most 30 seconds, after which Tesla receives retries no faster
@@ -1777,6 +1823,8 @@ class EvCharger:
 
         commandable = self._vehicle_commandable()
         if not commandable:
+            if evcs_balance.controller is not None:
+                evcs_balance.controller.cancel_enable()
             if smart.get("handled"):
                 status = ("away" if not t.is_home else
                           "unplugged" if not t.is_plugged else "supercharging")
@@ -1790,6 +1838,8 @@ class EvCharger:
 
         authorized_mode = self._authorized_charge_mode(smart)
         self._last_authorized_mode = authorized_mode
+        if (authorized_mode is None or t.is_full) and evcs_balance.controller is not None:
+            evcs_balance.controller.cancel_enable()
         if authorized_mode is not None and not t.is_full:
             if self._manual_stop_requested() or self._ensure_evcs_enabled() is False:
                 return False
@@ -1966,11 +2016,11 @@ class EvCharger:
         return "ok" if EvCharger._smart_command_ok(result) else "failed"
 
     def _smart_target_amps(self, slot: dict) -> int:
-        """Return the desired Tesla request while Maxem owns delivered current.
+        """Return the desired Tesla request while the EVCS owns delivered current.
 
         Planned kW is the conservative energy-accounting rate, not the Tesla
         command ceiling. Grid/mixed blocks request the configured installation
-        maximum once and let Maxem reduce actual delivery. Solar control passes
+        maximum once and let the EVCS reduce actual delivery. Solar control passes
         an explicit live-surplus amp target and remains continuously adjustable.
         """
         explicit_amps = slot.get("target_amps")
@@ -2024,7 +2074,7 @@ class EvCharger:
 
         A stable synthetic block lets the normal smart command/acknowledgement,
         manual-ownership, target-limit, and Tesla fallback safeguards remain the
-        sole command path. Maxem still controls delivered current independently.
+        sole command path. The EVCS still controls delivered current independently.
         """
         solar = self._smart_surplus_context(smart)
         if solar is smart:
@@ -2099,7 +2149,7 @@ class EvCharger:
     def _surplus_target_amps(self) -> int:
         """Return the safe, currently available PV-surplus current request.
 
-        ``ChargeCurrentRequestMax`` is pushed read-only Fleet Telemetry. Maxem may
+        ``ChargeCurrentRequestMax`` is pushed read-only Fleet Telemetry. The EVCS may
         lower it transiently, so its last valid value is useful as a conservative
         operational cap for live PV tracking but must never rewrite the configured
         ceiling or a grid/smart plan. Fleet signals are change-driven, so elapsed
@@ -2175,7 +2225,7 @@ class EvCharger:
                 "EvCharger [Tesla API]: confirmed set_charging_amps - "
                 "accepted %d A/phase bootstrap produced %.1f A delivery after "
                 "attempt %d; delivery rose above 5 A; releasing current control "
-                "to Maxem.",
+                "to the EVCS.",
                 target,
                 _num(self.charging_amps),
                 attempts,
@@ -2197,7 +2247,7 @@ class EvCharger:
             logging.info(
                 "EvCharger [Tesla API]: set_charging_amps no longer needed - "
                 "fresh ABB delivery rose above 5 A after attempt %d; releasing "
-                "current control to Maxem.",
+                "current control to the EVCS.",
                 attempts,
             )
             self._smart_current_pending = None
@@ -2206,9 +2256,8 @@ class EvCharger:
         if isinstance(pending, dict):
             attempts = int(pending.get("attempts", 0))
             sent_at = _num(pending.get("sent_at"), 0.0)
-            # Maxem can publish a newer, lower request immediately after our
-            # accepted command. Wait the full acknowledgement interval before
-            # the one allowed retry instead of responding to that edge.
+            # Wait through the acknowledgement window before retrying a
+            # mismatching current request.
             due = now_ts - sent_at >= SMART_COMMAND_ACK_TIMEOUT_S
             if due:
                 return (
@@ -2220,20 +2269,17 @@ class EvCharger:
                 else "pending_at_risk"
             ), False
         if self._last_commanded_amps == target:
-            # A value changed after prior confirmation. Do not fight a user or Maxem; only
+            # A value changed after prior confirmation. Do not fight a user or the EVCS; only
             # accepted-but-unconfirmed commands receive bounded retries.
             return "external_change", False
         return "required", True
 
     def _smart_start_confirmed(self, pending: dict) -> bool:
         """Require physical or post-command pushed evidence for charge start."""
-        now = time.time()
-        for phase in (1, 2, 3):
-            timestamp = _num(self.global_state.get(
-                f"tesla_l{phase}_current_updated_at"), 0.0)
-            current = _num(getattr(self, f"l{phase}_charging_amps", 0), 0.0)
-            if timestamp > 0 and -5 <= now - timestamp <= ABB_DRAW_FRESH_S and current >= 1:
-                return True
+        # Either local meter can prove the car is drawing. Fleet's
+        # optimistic charging flag alone cannot acknowledge a start.
+        if self._local_charger_draw() is True:
+            return True
         sent_at = _num((pending or {}).get("sent_at"), 0.0)
         if sent_at <= 0:
             return False
@@ -2404,9 +2450,9 @@ class EvCharger:
         plan = smart["plan"]
         job = smart["job"]
         target_soc = _num(plan.get("target_soc", job.get("target_soc")), 0.0)
-        if not 50 <= target_soc <= 100:
+        if not 1 <= target_soc <= 100:
             return "limit_invalid"
-        target_limit = int(round(target_soc))
+        target_limit = max(50, int(round(target_soc)))
         observed_limit, _observed_limit_at = self._smart_observation(
             "tesla_soc_setpoint", "tesla_soc_setpoint_updated_at",
             "vehicle_soc_setpoint", "charge_limit_update_ts")
@@ -2517,6 +2563,9 @@ class EvCharger:
             and limit_status not in {"limit_pending"}
         ):
             return limit_status
+        if 1 <= _num(plan.get("target_soc", job.get("target_soc")), 0) < 50:
+            # Remove any owned fallback left by a previous higher target.
+            return self._remove_smart_fallback(smart, force=True)
         if not getattr(self, "_smart_schedule_supported", True):
             return "unsupported"
         now_ts = smart["now"].timestamp()
@@ -2548,7 +2597,7 @@ class EvCharger:
             longitude = float(retrieve_setting("HOME_ADDRESS_LONG"))
         except (TypeError, ValueError):
             return "missing_location"
-        if start is None or deadline is None or not 50 <= target_soc <= 100:
+        if start is None or deadline is None or not 1 <= target_soc <= 100:
             return "invalid_plan"
 
         # The planner's capacity-safe start can span sparse, provisional slots across many
@@ -2878,12 +2927,22 @@ class EvCharger:
             return False
         if not cleared:
             return False
+        self._smart_complete_command = None
+        self._smart_start_pending = self._smart_current_pending = None
         self._smart_plan = None
         self._smart_job = None
         self._smart_job_loaded = True
         self._smart_owns_charge = False
         self._charge_mode = None
         return True
+
+    def _smart_start(self, smart):
+        """Keep a direct Complete reply through retries of schedule cleanup."""
+        result = self.tesla.start_tesla_charge()
+        self._mark_command()
+        if result == "complete":
+            self._smart_complete_command = (smart["job_id"], time.time())
+        return result
 
     def _control_smart_charging(self, smart: dict) -> bool:
         """Execute and reconcile stable smart-plan blocks under controller authority."""
@@ -2899,13 +2958,19 @@ class EvCharger:
             # A paused/terminal snapshot may be the first plan this process sees after a
             # restart. One idempotent removal of our deterministic ID is therefore warranted
             # even when the in-memory installed signature is unknown.
-            fallback = self._remove_smart_fallback(smart, force=True)
+            local_stop = smart.get("local_target_reached") and self._smart_apply()
+            if not local_stop:
+                fallback = self._remove_smart_fallback(smart, force=True)
             stopped = True
             if self._charging_now():
                 stopped = self._stop_charge(
-                    f"smart-charge job {status}", force=False)
+                    f"smart-charge job {status}", force=bool(local_stop))
                 if stopped and self._charge_mode is None:
                     self._smart_owns_charge = False
+            if stopped and (local_stop or smart.get("tesla_target_complete")) and self._smart_apply():
+                self.global_state.set("ev_local_target_stopped_at", smart["now"].timestamp())
+            if local_stop:
+                fallback = self._remove_smart_fallback(smart, force=True)
             cancelled_run = (
                 reason == "durable_job_removed"
                 and str(
@@ -3078,8 +3143,10 @@ class EvCharger:
                         job_id=job_id, fallback="preserved")
                     return True
                 if self._cooldown_ok():
-                    result = self.tesla.start_tesla_charge()
-                    self._mark_command()
+                    result = self._smart_start(smart)
+                    if result == "complete":
+                        self._smart_start_pending = None
+                        return False
                     attempts += 1
                     self._smart_start_pending = {
                         "sent_at": now_ts,
@@ -3188,11 +3255,23 @@ class EvCharger:
             return False
 
         if owns and charging:
+            # Grid blocks let the station regulate delivery. Explicit solar
+            # requests still have to follow the changing surplus.
+            pending = getattr(self, "_smart_current_pending", None)
+            requested = bool(pending or (
+                self._charge_mode == "smart" and self._last_commanded_amps is not None))
+            if slot.get("target_amps") is None and self._evcs_delivering(requested):
+                if pending and pending.get("accepted"):
+                    self._last_commanded_amps = pending["target"]
+                self._smart_current_pending = None
+                self._set_smart_state("charging", reason="active_plan_block",
+                                      target_amps=target, job_id=job_id, fallback=fallback)
+                return True
             current_status, should_command = self._smart_current_ack(
                 target, smart["now"].timestamp())
             if should_command and self._cooldown_ok():
                 # Compare desired plan current with the last desired command, never with ABB
-                # measured current; Maxem remains free to throttle actual delivery.
+                # measured current; the EVCS remains free to throttle actual delivery.
                 if self.tesla.set_tesla_charge_amps(
                         target, installation_ceiling=self._smart_installation_ceiling()):
                     self._record_smart_current_command(
@@ -3256,8 +3335,10 @@ class EvCharger:
             self._set_smart_state("waiting", reason=f"set_current_{current_status}",
                                   target_amps=target, job_id=job_id, fallback=fallback)
             return True
-        started = self.tesla.start_tesla_charge()
-        self._mark_command()
+        started = self._smart_start(smart)
+        if started == "complete":
+            self._smart_start_pending = None
+            return False
         previous_start = getattr(self, "_smart_start_pending", None)
         self._smart_start_pending = {
             "sent_at": smart["now"].timestamp(),
@@ -3304,6 +3385,8 @@ class EvCharger:
         auto-retrying and send a CRITICAL Pushover alert asking for manual intervention (Tesla
         app or physically unplugging the car) — see ``_notify_stop_escalation``.
         """
+        if evcs_balance.controller is not None:
+            evcs_balance.controller.cancel_enable()
         now = time.time()
         pending_confirmation = getattr(
             self, "_stop_confirmation_pending", None)

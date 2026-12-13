@@ -1707,8 +1707,11 @@ function evSmartDailyPlan(data) {
     pendingEnergy > 0 ? `${pendingEnergy.toFixed(1)} kWh source pending` : null,
   ].filter(Boolean).join(", ");
   const policy = "Solar surplus is used when it costs less than the energy it replaces; low-cost grid covers the remaining deadline need.";
+  const scheduleNote = plan.tesla_schedule
+    ? "When available, the exact Tesla app schedule is shown below."
+    : "These blocks run under live control.";
   introText.textContent = strategy
-    ? `${totalEnergy == null ? "Energy is" : `${totalEnergy.toFixed(1)} kWh`} planned over ${days.length} days. ${policy}${sourceSummary ? ` Current forecast: ${sourceSummary}.` : ""} Future days update as prices and solar forecasts arrive. These blocks run under live control; the exact Tesla app schedule is shown below.`
+    ? `${totalEnergy == null ? "Energy is" : `${totalEnergy.toFixed(1)} kWh`} planned over ${days.length} days. ${policy}${sourceSummary ? ` Current forecast: ${sourceSummary}.` : ""} Future days update as prices and solar forecasts arrive. ${scheduleNote}`
     : `${totalEnergy == null ? "Charging is" : `${totalEnergy.toFixed(1)} kWh`} scheduled in the best available windows before ${new Date(job.ready_by).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false})}. ${policy}${sourceSummary ? ` Current forecast: ${sourceSummary}.` : ""}`;
   intro.appendChild(introTitle);
   intro.appendChild(introText);
@@ -1842,6 +1845,7 @@ function renderEvSmartCharge(data) {
     readyDate.value = parts.date;
     evSmartPopulateTimeOptions(readyTime, parts.time);
   }
+  updateLocalTargetNotice(targetInput);
   const saveButton = document.getElementById("ev-smart-save");
   if (saveButton && !saveButton.disabled) saveButton.textContent = job ? "Update plan" : "Plan charge";
 
@@ -3211,8 +3215,14 @@ document.querySelectorAll("[data-vehicle-refresh]").forEach((btn) => {
   });
 });
 
+function updateLocalTargetNotice(input) {
+  const notice = document.getElementById("ev-smart-local-target");
+  if (notice) notice.hidden = !(Number(input?.value) > 0 && Number(input.value) < 50);
+}
+
 const evSmartForm = document.getElementById("ev-smart-charge-form");
 if (evSmartForm) {
+  evSmartForm.addEventListener("input", () => updateLocalTargetNotice(document.getElementById("ev-smart-target-soc")));
   evSmartForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const target = document.getElementById("ev-smart-target-soc");

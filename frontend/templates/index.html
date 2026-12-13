@@ -270,7 +270,7 @@
               <span>Target SoC</span>
               <span class="ev-smart-input-with-unit">
                 <input id="ev-smart-target-soc" name="target_soc" type="number"
-                       min="50" max="100" step="1" value="80" inputmode="numeric" required>
+                       min="1" max="100" step="1" value="80" inputmode="numeric" required>
                 <span>%</span>
               </span>
             </label>
@@ -285,6 +285,7 @@
             </fieldset>
             <button id="ev-smart-save" type="submit" class="btn">Plan charge</button>
           </form>
+          <div id="ev-smart-local-target" class="muted" hidden>Below 50%, the service sends Stop when it sees your target. Tesla is set to 50%. Delayed or missing telemetry can cause overshoot. No onboard schedule is installed.</div>
           <div id="ev-smart-message" class="ev-smart-message muted" aria-live="polite"></div>
           <div id="ev-smart-summary"></div>
           <div id="ev-smart-plan" class="ev-smart-plan" aria-label="Daily EV charge plan"></div>
