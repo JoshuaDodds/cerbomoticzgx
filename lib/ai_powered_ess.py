@@ -38,6 +38,7 @@ from pathlib import Path
 
 from dateutil import parser as date_parser
 
+from lib.ess_tariff import exchange_price, export_rate, feed_in_limit, uses_separate_export
 from lib.config_retrieval import retrieve_setting
 from lib.forecast_projection import PV_SURPLUS_FULL_SOC
 
@@ -484,6 +485,10 @@ class OptimizationEngine:
     def _sell_price(self, buy_price: float) -> float:
         return buy_price * self.export_price_factor - self.export_fee
 
+    def _slot_sell(self, slot):
+        return export_rate(slot['start'], slot['buy'], slot['spot'],
+                           self.export_price_factor, self.export_fee)
+
     def _snap_soc(self, soc: float) -> float:
         value = max(0.0, min(float(soc), 100.0))
         return min(self.soc_states, key=lambda state: abs(state - value))
@@ -517,6 +522,7 @@ class OptimizationEngine:
                     'start': _coerce_datetime(p['start']),
                     'total': float(p['total']),
                     'level': p.get('level'),
+                    'spot': exchange_price(p),
                 })
             except (KeyError, TypeError, ValueError) as e:
                 logging.warning("AI_ESS: Skipping malformed price point %s (%s).", p, e)
@@ -558,6 +564,7 @@ class OptimizationEngine:
                 expanded.append({
                     'start': sub_start,
                     'buy': p['total'],
+                    'spot': p['spot'],
                     'load': native_load / k,
                     'pv': native_pv / k,
                 })
@@ -574,7 +581,8 @@ class OptimizationEngine:
 
         # Precompute buy/sell prices and net AC load per slot.
         buy_prices = [p['buy'] for p in future_prices]
-        sell_prices = [self._sell_price(b) for b in buy_prices]
+        export_rates = [self._slot_sell(p) for p in future_prices]
+        sell_prices = [rate if rate is not None else 0.0 for rate in export_rates]
         net_loads = [p['load'] - p['pv'] for p in future_prices]
 
         # PV-first cannot actively export battery energy. On a large battery,
@@ -672,9 +680,12 @@ class OptimizationEngine:
         continuation = _continuation_assumptions(
             self, buy_prices, net_loads, slot_duration_h)
 
+        feed_in_enabled = str(retrieve_setting('NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED')).lower() not in ('false', '0', 'off', 'no')
         for t in range(steps):
             buy = buy_prices[t]
             sell = sell_prices[t]
+            curtail_export = (uses_separate_export(future_prices[t]['start']) and sell < 0
+                              and feed_in_enabled)
             net_load = net_loads[t]
 
             for state, base_cost in dp[t].items():
@@ -744,7 +755,7 @@ class OptimizationEngine:
 
                     if raw_grid_energy > self.max_power_import * slot_duration_h + EPS:
                         continue
-                    export_limit_kwh = self.max_power_export * slot_duration_h
+                    export_limit_kwh = 0.0 if curtail_export else self.max_power_export * slot_duration_h
                     pv_curtailed_kwh = max(
                         0.0, -raw_grid_energy - export_limit_kwh)
                     grid_energy = raw_grid_energy + pv_curtailed_kwh
@@ -810,7 +821,7 @@ class OptimizationEngine:
                     if (active_grid_charge
                             and not policy['grid_charge_allowed_by_step'][t]):
                         continue
-                    if active_battery_export and not policy['allow_active_battery_export']:
+                    if active_battery_export and (export_rates[t] is None or not policy['allow_active_battery_export']):
                         continue
                     if (active_battery_export
                             and nsoc < protected_floor - EPS):
@@ -1044,7 +1055,8 @@ class OptimizationEngine:
                 'pv': round(future_prices[t - 1].get('pv', 0.0), 4),     # production (kWh)
                 'load': round(future_prices[t - 1].get('load', 0.0), 4), # consumption (kWh)
                 'price': buy,
-                'sell': round(self._sell_price(buy), 4),
+                'sell': round(sell_prices[t - 1], 4),
+                'export_price_available': export_rates[t - 1] is not None,
                 'strategy': policy['policy_name'],
                 'protected_soc': round(protected_floor_by_step[t - 1], 4),
                 'charge_target_stage_start': bool(starts_stage),
@@ -1634,7 +1646,11 @@ class OptimizationEngine:
             'grid_assist': mode == 'hold',
             'pv_surplus': pv_surplus,
             'current_price': first['price'],
-            'limit_feed_in': first['price'] < 0,
+            'current_sell_price': first['sell'] if first.get('export_price_available', True) else None,
+            'limit_feed_in': feed_in_limit(
+                first['time'], first['price'],
+                first['sell'] if first.get('export_price_available', True) else None,
+            ),
             'slot_duration_h': slot_seconds / 3600.0,
             'strategy': policy_name,
         }
@@ -1905,6 +1921,7 @@ def _price_horizon_signature(price_data, load_forecast=None, pv_forecast=None,
             prices.append((
                 _coerce_datetime(point.get('start')).isoformat(),
                 round(float(point.get('total')), 5),
+                exchange_price(point),
             ))
         except (AttributeError, TypeError, ValueError):
             continue

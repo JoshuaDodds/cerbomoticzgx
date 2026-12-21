@@ -81,6 +81,52 @@ const gapRow = vm.runInContext(`makeSlotRow({
 assert.match(gapRow, /UNKNOWN/);
 assert.doesNotMatch(gapRow, /0\.00|5→46|cost<\/span>/);
 
+const comparison = vm.runInContext(`makeSlotRow({
+  time: "2026-12-20T03:45:00+01:00", settled: true,
+  control_action: "BUY", planned_control_action: "BUY",
+  final_controller_action: "BUY", planned_reason: "Below 10 < 12 cents",
+  price: .1, sell: 0, planned_grid_kwh: 2, planned_net_eur: -.2,
+  actual_import_kwh: 0, actual_export_kwh: null,
+  actual_cost: 0, actual_reward: null,
+  soc_start: 40, soc_end: 40,
+  execution_status: "Charge not observed", execution_detail: "Cause unknown"
+}).map(row => row.innerHTML)`, context);
+assert.match(comparison[0], /Charge not observed/);
+assert.match(comparison[1], /Below 10 &lt; 12 cents/);
+assert.match(comparison[1], /€0\.1000 \/ €0\.0000/);
+assert.match(comparison[1], /Final controller instruction<\/small>BUY/);
+assert.match(comparison[1], /Planned net grid energy[^<]*<\/small>\+2\.00 kWh/);
+assert.match(comparison[1], /Measured grid import \/ export<\/small>0\.00 kWh \/ —/);
+assert.match(comparison[1], /Planned net cost<\/small>.*€0\.20 cost/);
+assert.match(comparison[1], /Meter-based net cost<\/small>—/);
+
+const unavailableExport = vm.runInContext(`makeSlotRow({
+  time: "2027-01-01T03:45:00+01:00", control_action: "IDLE",
+  price: .1, sell: 0, export_price_available: false,
+  grid_energy: -1, soc_end: 100
+}).map(row => row.innerHTML)`, context);
+assert.match(unavailableExport[0], /Export price unavailable/);
+assert.doesNotMatch(unavailableExport[0], /<span class="cost">/);
+assert.match(unavailableExport[1], /€0\.1000 \/ —/);
+
+assert.strictEqual(
+  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: -.02}})`, context),
+  "Buy 10.00¢/kWh · Sell -2.00¢/kWh (export costs money)",
+);
+assert.strictEqual(
+  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: 0}})`, context),
+  "Buy 10.00¢/kWh · Sell 0.00¢/kWh",
+);
+assert.strictEqual(
+  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: null}})`, context),
+  "Buy 10.00¢/kWh · Sell unavailable",
+);
+assert.strictEqual(
+  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: 0,
+    price_valid_until: "2027-01-01T03:45:00+01:00"}}, Date.parse("2027-01-01T03:45:00+01:00"))`, context),
+  "Tariff prices unavailable",
+);
+
 const noForecast = `({available: true, day_summary: {days: [{
   is_today: true, forecast_available: false, net: 21.827,
   actual: {import_cost: 21.827, export_rev: 0}

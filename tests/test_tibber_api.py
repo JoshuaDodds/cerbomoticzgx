@@ -370,6 +370,64 @@ def test_live_feed_discards_old_provider_samples_before_publishing(monkeypatch, 
     assert home._callbacks['live_measurement'] == []
 
 
+def test_live_feed_recovers_from_disconnect_without_republishing_older_counters(monkeypatch, tmp_path):
+    import asyncio
+
+    import pytest
+
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    counters = []
+    closes = []
+    stamp = datetime.now(timezone.utc)
+
+    def publish(topic, **kwargs):
+        if topic == "Tibber/home/energy/day/imported":
+            counters.append(float(json.loads(kwargs["payload"])["value"]))
+
+    def sample(seconds, imported):
+        return types.SimpleNamespace(
+            timestamp=(stamp + timedelta(seconds=seconds)).isoformat(),
+            accumulated_consumption=imported, accumulated_cost=18,
+            accumulated_production=0, accumulated_reward=0, currency="EUR",
+            power_factor=1, average_power=1000, max_power=1000, max_power_production=0,
+        )
+
+    monkeypatch.setattr(module.client, "publish", publish)
+    monkeypatch.setattr(module, "domoticz_update", lambda *args: None)
+
+    class Home:
+        def __init__(self):
+            self.tibber_client = types.SimpleNamespace(user_agent=None)
+            self._callbacks = {"live_measurement": []}
+
+        def event(self, name):
+            def register(callback):
+                self._callbacks[name].append(callback)
+                return callback
+            return register
+
+        async def start_websocket_loop(self, **kwargs):
+            callback, = self._callbacks["live_measurement"]
+            if not closes:
+                await callback(sample(0, 50))
+                raise TimeoutError("simulated Tibber disconnect")
+            await callback(sample(-5, 49.9))
+            await callback(sample(0, 50))
+            await callback(sample(5, 50.1))
+
+        async def close_websocket_connection(self):
+            closes.append(True)
+
+    home = Home()
+    with pytest.raises(TimeoutError, match="simulated Tibber disconnect"):
+        asyncio.run(module.live_measurements(home))
+    assert home._callbacks["live_measurement"] == []
+    asyncio.run(module.live_measurements(home))
+    assert home._callbacks["live_measurement"] == []
+    assert closes == [True, True]
+    assert counters == [50, 50.1]
+
+
 def test_close_compatibility_uses_client_api_and_is_idempotent(monkeypatch, tmp_path):
     import asyncio
     module, _ = _load_tibber_api(monkeypatch, tmp_path)

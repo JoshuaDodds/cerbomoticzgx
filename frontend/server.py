@@ -102,6 +102,42 @@ def api_history_accuracy():
     return jsonify(data.forecast_accuracy(days))
 
 
+@app.route("/api/history/baseline")
+def api_history_baseline():
+    """Compare the last seven completed days with a solar-first battery."""
+    from datetime import date, time as wall_time, timedelta
+    from zoneinfo import ZoneInfo
+
+    from lib.ess_weekly_baseline import BaselineBattery, compare_week
+    from lib.history_store import read_day
+
+    settings = data._env()
+    zone = ZoneInfo(settings.get("TIMEZONE") or "Europe/Amsterdam")
+    today = datetime.now(zone).date()
+    selected_day = request.args.get("end")
+    try:
+        last_day = date.fromisoformat(selected_day) if selected_day else today - timedelta(days=1)
+        first_day = last_day - timedelta(days=6)
+        next_day = last_day + timedelta(days=1)
+    except (ValueError, OverflowError):
+        return jsonify({"error": "Select a valid end date in YYYY-MM-DD format."}), 400
+    if last_day >= today:
+        return jsonify({"error": "Select a completed day."}), 400
+
+    records = (
+        row
+        for day in range(8)
+        for row in read_day(first_day + timedelta(days=day), settings.get("HISTORY_DIR"))
+    )
+    report = compare_week(
+        records,
+        datetime.combine(first_day, wall_time.min, zone).timestamp(),
+        datetime.combine(next_day, wall_time.min, zone).timestamp(),
+        BaselineBattery.from_settings(settings),
+    )
+    return jsonify(start=first_day.isoformat(), end=last_day.isoformat(), **report)
+
+
 @app.route("/api/weather")
 def api_weather():
     """Cached weather forecast and shadow adjustment summary."""
@@ -460,20 +496,46 @@ def _boolish(value, default=False):
 
 
 def _set_ai_ess_override(enabled: bool):
-    """Persist the runtime AI ESS override and idle Victron once when enabling.
+    from lib.energy_broker import update_grid_override
 
-    The optimizer reads this state and stands down while it is on; it does not keep
-    writing setpoints, so external/Victron changes remain undisturbed afterwards.
-    """
-    from lib.global_state import GlobalStateClient
-    from lib.victron_integration import ac_power_setpoint
+    update_grid_override(enabled)
+    if not enabled:
+        # Resume on a worker so the UI doesn't wait for the full optimization.
+        from threading import Thread
+        from lib.energy_broker import run_ai_optimizer
+        Thread(target=run_ai_optimizer, daemon=True).start()
 
-    state = GlobalStateClient()
-    state.set("ai_ess_override_enabled", bool(enabled))
-    publish_message("Cerbomoticzgx/system/ai_ess_override_enabled", message="True" if enabled else "False", retain=True)
-    if enabled:
-        state.set("ai_grid_assist", "off")
-        ac_power_setpoint(watts="0.0", override_ess_net_mettering=False, silent=False)
+
+@app.route("/api/control/grid-setpoint", methods=["POST"])
+def api_control_grid_setpoint():
+    import math
+    from lib.config_retrieval import retrieve_setting
+    from lib.energy_broker import update_grid_override
+
+    body = request.get_json(silent=True)
+    power = body.get("kw") if isinstance(body, dict) else None
+    if type(power) not in (int, float) or not -math.inf < power < math.inf:
+        return jsonify({"ok": False, "error": "Enter a finite grid setpoint in kW."}), 400
+    try:
+        import_limit = float(retrieve_setting("ESS_MAX_GRID_IMPORT_KW") or 17.0)
+        export_limit = float(retrieve_setting("ESS_MAX_GRID_EXPORT_KW") or 16.0)
+        if not all(math.isfinite(v) and v >= 0 for v in (import_limit, export_limit)):
+            raise ValueError("Invalid configured grid limits")
+    except (ValueError, TypeError):
+        return jsonify({"ok": False, "error": "Check the configured grid power limits."}), 409
+    if not -export_limit <= power <= import_limit:
+        return jsonify({"ok": False, "error": f"Enter between {-export_limit:g} and {import_limit:g} kW."}), 400
+    watts = round(power * 1000)
+    if not -export_limit * 1000 <= watts <= import_limit * 1000:
+        return jsonify({"ok": False, "error": "The rounded setpoint exceeds a configured grid limit."}), 400
+    try:
+        update_grid_override(True, watts=watts)
+    except TimeoutError as error:
+        return jsonify({"ok": False, "error": str(error)}), 409
+    except Exception:
+        logging.exception("Manual grid setpoint request failed")
+        return jsonify({"ok": False, "error": "Could not apply the grid setpoint. Check Override and the Victron reading."}), 503
+    return jsonify({"ok": True, "watts": watts})
 
 
 def _set_grid_assist_toggle(enabled: bool):

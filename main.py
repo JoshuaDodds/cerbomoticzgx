@@ -183,6 +183,12 @@ def _restore_control_state():
     restore_and_publish('ess_net_metering_enabled', default=False)
     restore_and_publish('ess_net_metering_overridden', default=False)
     restore_and_publish('ai_ess_override_enabled', default=False)
+    restore_and_publish('manual_grid_setpoint_active', default=False,
+                        topic='Cerbomoticzgx/GlobalState/manual_grid_setpoint_active')
+    restore_and_publish('ai_success_timestamp', default=0,
+                        topic='Cerbomoticzgx/GlobalState/ai_success_timestamp')
+    restore_and_publish('ai_control_action', default='IDLE',
+                        topic='Cerbomoticzgx/GlobalState/ai_control_action')
     restore_and_publish('grid_charging_enabled', default=False)
     restore_and_publish('grid_charging_enabled_by_price', default=False)
     restore_and_publish('ev_charge_requested', default=False,

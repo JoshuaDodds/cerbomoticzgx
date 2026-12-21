@@ -803,3 +803,23 @@ def test_logs_route_returns_buffered_lines(monkeypatch):
 
     assert response.status_code == 200
     assert response.get_json() == {"lines": ["line one", "line two"]}
+
+
+def test_manual_grid_setpoint_validates_kw_and_enters_override(monkeypatch):
+    from lib import config_retrieval
+
+    calls = []
+    monkeypatch.setattr(config_retrieval, "retrieve_setting", lambda key: {
+        "ESS_MAX_GRID_IMPORT_KW": "12", "ESS_MAX_GRID_EXPORT_KW": "8",
+    }.get(key))
+    monkeypatch.setitem(sys.modules, "lib.energy_broker", types.SimpleNamespace(
+        update_grid_override=lambda enabled, watts: calls.append((enabled, watts)),
+    ))
+    client = server.app.test_client()
+    for payload in ({}, [], {"kw": True}, {"kw": "-6"}, {"kw": -8.001}, {"kw": 12.001}, {"kw": 10**400}):
+        assert client.post("/api/control/grid-setpoint", json=payload).status_code == 400
+    assert calls == []
+    for kw, watts in ((-6, -6000), (3.125, 3125), (0, 0)):
+        response = client.post("/api/control/grid-setpoint", json={"kw": kw})
+        assert response.get_json() == {"ok": True, "watts": watts}
+    assert calls == [(True, -6000), (True, 3125), (True, 0)]

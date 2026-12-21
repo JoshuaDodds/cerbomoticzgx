@@ -406,7 +406,7 @@ class TestAIPoweredESS(unittest.TestCase):
         # window as a reason to retain profitable energy through the evening.
         base_time = datetime(2099, 6, 28, 20, 0, tzinfo=tz.UTC)
         prices = [
-            {'start': base_time + timedelta(hours=i), 'total': 0.40, 'level': 'NORMAL'}
+            {'start': base_time + timedelta(hours=i), 'total': 0.40, 'energy': 0.40, 'resolution': 'QUARTER_HOURLY', 'level': 'NORMAL'}
             for i in range(4)
         ]
 
@@ -425,7 +425,7 @@ class TestAIPoweredESS(unittest.TestCase):
     def test_same_day_horizon_retains_bounded_household_energy(self):
         base_time = datetime(2099, 6, 28, 20, 0, tzinfo=tz.UTC)
         prices = [
-            {'start': base_time + timedelta(hours=i), 'total': 0.40}
+            {'start': base_time + timedelta(hours=i), 'total': 0.40, 'energy': 0.40, 'resolution': 'QUARTER_HOURLY'}
             for i in range(4)
         ]
         engine = self._arb_engine(terminal_value_factor=1.0)

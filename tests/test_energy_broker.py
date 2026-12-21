@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import sys
 import json
 import types
+from threading import RLock
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +19,7 @@ sys.modules.setdefault("lib.tibber_api", stub_tibber_api)
 
 stub_victron_integration = types.ModuleType("lib.victron_integration")
 stub_victron_integration.ac_power_setpoint = MagicMock()
+stub_victron_integration.grid_setpoint_writer = RLock()
 stub_victron_integration.limit_grid_feed_in = MagicMock()
 stub_victron_integration.set_minimum_ess_soc = MagicMock()
 stub_victron_integration.regulate_battery_max_voltage = MagicMock()
@@ -1982,6 +1984,72 @@ def test_ai_ess_override_observes_and_settles_without_control_writes(monkeypatch
         control.assert_not_called()
 
 
+@pytest.mark.parametrize("later_prices_available", [False, True])
+def test_optimizer_restart_with_missing_prices_keeps_active_charge_until_replan(
+    monkeypatch, later_prices_available,
+):
+    from lib.helpers import startup_helpers
+
+    optimizer, controls, history, settlement, plans = _stub_observational_optimizer_run(
+        monkeypatch, {"ac_in_connected": 1, "batt_soc": 57}
+    )
+    fresh_prices = energy_broker.get_all_price_points
+    charge_plan = optimizer.return_value
+    charge_plan.update(control_action="BUY", grid_assist=False, mode="buy")
+    charge_plan["schedule"][0].update(control_action="BUY", action="buy")
+    monkeypatch.setattr(energy_broker, "_apply_low_soc_retain_before_cheaper_buy",
+                        lambda result, soc: result)
+    monkeypatch.setattr(energy_broker, "_apply_sell_hysteresis", lambda result: result)
+    # Capture the standing program as though it was already sent before restart.
+    assert energy_broker.run_ai_optimizer()
+    assert plans[0]["control_action"] == "BUY"
+    assert plans[0]["victron_slots"]
+    before = {name: control.call_count for name, control in controls.items()}
+    assert before["clear"] == 1 and before["publish"] >= 4
+
+    # Recreate the state table and restore only the controller's retained values.
+    import ast
+    retained = {
+        "Cerbomoticzgx/GlobalState/ai_success_timestamp": energy_broker.STATE.get("ai_success_timestamp"),
+        "Cerbomoticzgx/GlobalState/ai_control_action": "BUY",
+    }
+    state = DummyState({"ac_in_connected": 1, "batt_soc": 59})
+    monkeypatch.setattr(energy_broker, "STATE", state)
+    monkeypatch.setattr(startup_helpers, "STATE", state)
+    monkeypatch.setattr(startup_helpers, "_publish_domoticz_aux", lambda: None)
+    monkeypatch.setattr(startup_helpers, "retrieve_message", retained.get)
+    monkeypatch.setattr(startup_helpers, "publish_message", lambda *args, **kwargs: None)
+    restore_def = next(node for node in ast.parse(Path("main.py").read_text()).body
+                       if isinstance(node, ast.FunctionDef) and node.name == "_restore_control_state")
+    exports = {"restore_and_publish": startup_helpers.restore_and_publish,
+               "logging": energy_broker.logging}
+    exec(compile(ast.Module(body=[restore_def], type_ignores=[]), "main.py", "exec"), exports)
+    exports["_restore_control_state"]()
+    assert state.get("ai_control_action") == "BUY"
+    assert state.get("ai_success_timestamp") == retained["Cerbomoticzgx/GlobalState/ai_success_timestamp"]
+    monkeypatch.setattr(startup_helpers, "retrieve_setting", lambda key: json.dumps([
+        {"sync": {"energy_broker": True}},
+    ]) if key == "ACTIVE_MODULES" else None)
+    later_prices = [
+        {
+            **point,
+            "start": (datetime.fromisoformat(point["start"]) + timedelta(hours=2)).isoformat(),
+        }
+        for point in fresh_prices()
+    ] if later_prices_available else []
+    monkeypatch.setattr(energy_broker, "get_all_price_points", lambda: later_prices)
+    startup_helpers.apply_energy_broker_logic()
+    assert energy_broker.run_ai_optimizer()
+    assert {name: control.call_count for name, control in controls.items()} == before
+    assert len(plans) == optimizer.call_count == history.call_count == settlement.call_count == 1
+
+    monkeypatch.setattr(energy_broker, "get_all_price_points", fresh_prices)
+    assert energy_broker.run_ai_optimizer()
+    assert len(plans) == optimizer.call_count == history.call_count == settlement.call_count == 2
+    assert controls["clear"].call_count == before["clear"] + 1
+    assert plans[1]["control_action"] == "BUY"
+
+
 def test_grid_offline_allows_emergency_reserve_discharge_without_control_writes(monkeypatch):
     optimizer, controls, history, settlement, plans = _stub_observational_optimizer_run(
         monkeypatch,
@@ -2132,7 +2200,8 @@ def test_ai_optimizer_applies_pv_nowcast_when_weather_unavailable(monkeypatch):
     from datetime import datetime, timedelta, timezone
     import lib.weather as weather
 
-    start = datetime(2026, 6, 29, 13, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    start = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
     prices = [
         {"start": (start + timedelta(minutes=15 * i)).isoformat(), "total": 0.20}
         for i in range(2)
@@ -2581,3 +2650,83 @@ def test_run_now_overlay_produces_feasible_winter_schedule(monkeypatch, tmp_path
     result = winter.OptimizationEngine().optimize(
         6, prices, overlaid, pv, discharge_blocked_slots=[p['start'] for p in prices])
     assert result and len(result['schedule']) == 8
+
+
+@pytest.fixture
+def manual_victron(monkeypatch):
+    from importlib.util import module_from_spec, spec_from_file_location
+    from lib import config_retrieval
+
+    read = config_retrieval.retrieve_setting
+    monkeypatch.setattr(config_retrieval, "retrieve_setting", lambda key: (
+        "52" if key in {"BATTERY_FLOAT_VOLTAGE", "BATTERY_ABSORPTION_VOLTAGE",
+                        "BATTERY_FULL_VOLTAGE"} else read(key)))
+    spec = spec_from_file_location("lib.victron_integration", "lib/victron_integration.py")
+    victron = module_from_spec(spec)
+    spec.loader.exec_module(victron)
+    monkeypatch.setitem(sys.modules, "lib.victron_integration", victron)
+    monkeypatch.setattr(energy_broker, "ac_power_setpoint", victron.ac_power_setpoint)
+    return victron
+
+
+def test_manual_grid_setpoint_failure_preserves_previous_plan(monkeypatch, manual_victron):
+    victron_integration = manual_victron
+
+    state = DummyState({"ai_ess_override_enabled": False})
+    monkeypatch.setattr(energy_broker, "STATE", state)
+    monkeypatch.setattr(victron_integration, "STATE", state)
+    writes = []
+
+    def fail(**_):
+        raise OSError("MQTT disconnected")
+
+    monkeypatch.setattr(energy_broker, "ac_power_setpoint", fail)
+    monkeypatch.setattr(energy_broker, "clear_victron_schedules", lambda: writes.append("clear"))
+    with pytest.raises(OSError):
+        energy_broker.update_grid_override(True, watts=-6000)
+    assert not state.get("ai_ess_override_enabled")
+    assert not victron_integration.manual_grid_setpoint_active()
+    assert writes == []
+
+
+def test_manual_grid_override_blocks_automatic_writes_until_neutralized(monkeypatch, manual_victron):
+    victron_integration = manual_victron
+
+    state = DummyState({})
+    monkeypatch.setattr(energy_broker, "STATE", state)
+    monkeypatch.setattr(victron_integration, "STATE", state)
+    monkeypatch.setattr(energy_broker, "publish_message", lambda *a, **k: None)
+    monkeypatch.setattr(victron_integration, "publish_message", lambda *a, **k: None)
+    writes = []
+    monkeypatch.setattr(energy_broker, "clear_victron_schedules", lambda: writes.append("clear"))
+    monkeypatch.setattr(victron_integration.publish, "single",
+                        lambda *a, **k: writes.append(k["payload"]))
+    energy_broker.update_grid_override(True, watts=-6000)
+    assert state.get("ai_ess_override_enabled")
+    victron_integration.ac_power_setpoint(watts="9999")
+    assert writes == ['{"value": -6000.0}', "clear"]
+    energy_broker.update_grid_override(False)
+    assert writes[-1] == '{"value": 0.0}'
+    assert not state.get("ai_ess_override_enabled")
+    victron_integration.ac_power_setpoint(watts="1234")
+    assert writes[-1] == '{"value": 1234}'
+
+
+def test_settlement_records_negative_export_reward_within_day(monkeypatch, tmp_path):
+    from lib.ess_tariff import CUTOVER
+
+    monkeypatch.setattr(energy_broker, "STATE", DummyState({}))
+    monkeypatch.setattr(energy_broker, "retrieve_setting",
+                        lambda key: str(tmp_path) if key == "HISTORY_DIR" else None)
+    monkeypatch.setattr(energy_broker, "_LAST_SLOT_PATH", str(tmp_path / "slot.json"))
+    result = {"control_action": "IDLE", "slot_duration_h": 0.25,
+              "schedule": [{"price": 0.10, "sell": -0.02, "grid_energy": -0.5}]}
+    start = CUTOVER.replace(hour=14)
+    _settle_with_fresh_grid(result, batt_soc=55, now=start, today_actuals={
+        "imp_kwh": 10, "imp_cost": 2, "exp_kwh": 1, "exp_rev": 0.2})
+    _settle_with_fresh_grid(result, batt_soc=55, now=start + timedelta(minutes=15), today_actuals={
+        "imp_kwh": 10, "imp_cost": 2, "exp_kwh": 1.5, "exp_rev": 0.19})
+    row = json.loads((tmp_path / "ess-2027-01-01.ndjson").read_text().splitlines()[-1])
+    assert row["actual_export_kwh"] == 0.5
+    assert row["actual_reward"] == pytest.approx(-0.01)
+    assert row["actual_net_eur"] == pytest.approx(-0.01)

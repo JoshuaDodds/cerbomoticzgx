@@ -45,6 +45,8 @@ def _prices():
         {
             "start": BASE_TIME + timedelta(hours=index),
             "total": price,
+            "energy": price,
+            "resolution": "QUARTER_HOURLY",
             "level": "NORMAL",
         }
         for index, price in enumerate(PRICES)

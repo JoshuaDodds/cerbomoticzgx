@@ -396,7 +396,7 @@ def test_override_and_grid_assist_controls_exist_after_restart():
     assert 'id="mobile-grid-assist"' in html
     assert html.index('id="restart"') < html.index('id="override"') < html.index('id="grid-assist"')
     assert html.index('id="mobile-restart"') < html.index('id="mobile-override"') < html.index('id="mobile-grid-assist"')
-    assert html.count("data-ai-override") == 2
+    assert html.count("data-ai-override") == 3
     assert html.count("data-grid-assist") == 3
     assert '"/api/control/ai-override"' in js
     assert '"/api/control/grid-assist"' in js

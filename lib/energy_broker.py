@@ -9,6 +9,7 @@ from lib.config_retrieval import retrieve_setting
 from lib.constants import cerboGxEndpoint, systemId0
 from lib.constants import logging, PythonToVictronWeekdayNumberConversion
 from lib.helpers import get_seasonally_adjusted_max_charge_slots, calculate_max_discharge_slots_needed, publish_message, round_up_to_nearest_10, remove_message, current_min_soc_reserve, clear_victron_schedules as _clear_victron_schedules_helper
+from lib.ess_tariff import AMSTERDAM, exchange_price, export_rate, feed_in_limit, uses_separate_export
 from lib.tibber_api import lowest_48h_prices, lowest_24h_prices
 from lib.notifications import pushover_notification
 from lib.tibber_api import publish_pricing_data, get_all_price_points
@@ -219,7 +220,7 @@ def _ai_optimizer_active_and_healthy() -> bool:
         return False
     last_ai_success = STATE.get('ai_success_timestamp')
     try:
-        return bool(last_ai_success) and (time.time() - float(last_ai_success) < 3600)
+        return bool(last_ai_success) and (0 <= time.time() - float(last_ai_success) < 3600)
     except (TypeError, ValueError):
         return False
 
@@ -396,7 +397,7 @@ def should_start_selling(price_now: float, batt_soc: float, ess_net_metering_bat
 
 
 def manage_sale_of_stored_energy_to_the_grid() -> None:
-    if _grid_connection_state() is False:
+    if _grid_connection_state() is False or _ai_ess_override_on():
         return
     # Defer to the AI optimizer when it is enabled and healthy (log only on change).
     if _is_truthy(retrieve_setting('AI_POWERED_ESS_ALGORITHM'), False):
@@ -411,6 +412,12 @@ def manage_sale_of_stored_energy_to_the_grid() -> None:
     ess_net_metering = STATE.get('ess_net_metering_enabled') or False
     ess_net_metering_overridden = STATE.get('ess_net_metering_overridden') or False
     ess_net_metering_batt_min_soc = STATE.get('ess_net_metering_batt_min_soc')
+
+    if uses_separate_export(_dt.now(AMSTERDAM)):
+        # The legacy schedule ranks imports and has no separate export series.
+        if _get_float_setting('ESS_EXPORT_AC_SETPOINT', -13000) == float(ac_setpoint or 0):
+            ac_power_setpoint(watts="0.0", override_ess_net_mettering=False)
+        return
 
     get_todays_n_highest_prices(batt_soc, ess_net_metering_batt_min_soc)
 
@@ -536,7 +543,7 @@ def set_charging_schedule(
     slots=None,
     charge_context=None,
 ):
-    if _grid_connection_state() is False:
+    if _grid_connection_state() is False or _ai_ess_override_on():
         return
     # Defer to the AI optimizer when it is enabled and healthy (log only on change).
     if _is_truthy(retrieve_setting('AI_POWERED_ESS_ALGORITHM'), False):
@@ -582,10 +589,6 @@ def set_charging_schedule(
     if max_items < 1:
         return False
 
-    # Clear the existing Victron schedules
-    clear_victron_schedules()
-
-    # Determine new schedule based on schedule type
     if schedule_type == '24h':
         new_schedule = lowest_24h_prices(price_cap=price_cap, max_items=max_items)
     elif schedule_type == '48h':
@@ -593,18 +596,21 @@ def set_charging_schedule(
     else:
         raise ValueError("Invalid schedule type. Use '24h' or '48h'.")
 
-    # Schedule the Victron ESS charging based on the new schedule
-    if len(new_schedule) > 0:
-        schedule = 0
-        for item in new_schedule:
-            hour = int(item[1])
-            day = item[0]
-            price = item[3]
-            schedule_victron_ess_charging(int(hour), schedule=schedule, day=day)
-            remove_message("Cerbomoticzgx/EnergyBroker/RunTrigger")  # Remove any retained messages on the topic which might retrigger scheduling again
-            if not silent:
-                push_notification(hour, day, price)
-            schedule += 1
+    from lib.victron_integration import grid_setpoint_writer
+
+    # Pricing can involve I/O. Recheck ownership after that call and serialize
+    # only the actual hardware writes with entry into manual override.
+    with grid_setpoint_writer:
+        if _ai_ess_override_on() or _grid_connection_state() is False:
+            return False
+        clear_victron_schedules()
+        for index, item in enumerate(new_schedule):
+            schedule_victron_ess_charging(int(item[1]), schedule=index, day=item[0])
+
+    for item in new_schedule:
+        remove_message("Cerbomoticzgx/EnergyBroker/RunTrigger")
+        if not silent:
+            push_notification(int(item[1]), item[0], item[3])
 
     return True
 
@@ -1536,7 +1542,8 @@ def _ai_ess_override_on() -> bool:
     Override deliberately does not disable sensing, planning, settlement, history,
     or dashboard publication. It removes only hardware-write authority.
     """
-    return _is_truthy(STATE.get('ai_ess_override_enabled'), False)
+    return (_is_truthy(STATE.get('ai_ess_override_enabled'), False)
+            or _is_truthy(STATE.get('manual_grid_setpoint_active'), False))
 
 
 def _grid_connection_state():
@@ -1686,7 +1693,8 @@ def _apply_sell_hysteresis(result):
         want_sell = (result.get('control_action') or '') == 'SELL'
         dwell_min = _get_float_setting('ESS_SELL_MIN_DWELL_MIN', 20.0)
         hyst = _get_float_setting('ESS_SELL_HYSTERESIS_EUR', 0.03)
-        price = float(result.get('current_price') or 0.0)
+        price = float(result.get('current_sell_price') if result.get('current_sell_price') is not None
+                      else result.get('current_price') or 0.0)
         now = time.time()
 
         state = {}
@@ -1798,9 +1806,17 @@ def _winter_safe_retain_result(prices, slot_duration_h):
     control active.
     """
     current_price = 0.0
+    now = _dt.now(AMSTERDAM)
+    current_sell = None
     for point in prices or []:
         try:
+            start = _coerce_datetime(point['start'])
+            if not start.timestamp() <= now.timestamp() < start.timestamp() + slot_duration_h * 3600:
+                continue
             current_price = float(point['total'])
+            current_sell = export_rate(start, current_price, exchange_price(point),
+                _get_float_setting('ESS_EXPORT_PRICE_FACTOR', 1.0),
+                _get_float_setting('ESS_EXPORT_FEE', 0.0248))
             break
         except (KeyError, TypeError, ValueError):
             continue
@@ -1832,7 +1848,8 @@ def _winter_safe_retain_result(prices, slot_duration_h):
         'grid_assist': True,
         'pv_surplus': False,
         'current_price': current_price,
-        'limit_feed_in': current_price < 0.0,
+        'current_sell_price': current_sell,
+        'limit_feed_in': feed_in_limit(now, current_price, current_sell),
         'slot_duration_h': slot_duration_h,
     }
 
@@ -2335,6 +2352,7 @@ def _apply_ev_smart_charge_to_forecast(
             _get_float_setting("DAILY_HOME_ENERGY_CONSUMPTION", 18.0) / 24.0
         )
         price_by_start = {}
+        sell_by_start = {}
         for point in price_slots or []:
             try:
                 start = _coerce_datetime(point["start"])
@@ -2344,6 +2362,8 @@ def _apply_ev_smart_charge_to_forecast(
             for part in range(sub_count):
                 sub_start = start + _td(minutes=15 * part)
                 price_by_start[round(sub_start.timestamp())] = buy
+                sell_by_start[round(sub_start.timestamp())] = export_rate(
+                    sub_start, buy, exchange_price(point), export_factor, export_fee)
 
         # Match the established live surplus rule: PV does not become available
         # to the car until enough forecast surplus has first protected the home
@@ -2378,7 +2398,7 @@ def _apply_ev_smart_charge_to_forecast(
             for part in range(sub_count):
                 start = native_start + _td(minutes=15 * part)
                 buy = price_by_start.get(round(start.timestamp()))
-                sell = (buy * export_factor - export_fee) if buy is not None else None
+                sell = sell_by_start.get(round(start.timestamp()))
                 raw_surplus = max(0.0, pv_part - base_part)
                 ess_reserved = min(raw_surplus, remaining_ess_pv_reservation)
                 remaining_ess_pv_reservation -= ess_reserved
@@ -2782,7 +2802,8 @@ def _publish_plan_json(result, *, batt_soc, price_points, pv_remaining,
             'mode': s['action'],
             'control_action': s.get('control_action'),
             'price': s['price'],
-            'sell': s.get('sell'),
+            'sell': s.get('sell') if s.get('export_price_available', True) else None,
+            'export_price_available': s.get('export_price_available', True),
             'soc_start': s['soc_start'],
             'soc_end': s['soc_end'],
             'grid_energy': s['grid_energy'],
@@ -2898,6 +2919,7 @@ def _publish_plan_json(result, *, batt_soc, price_points, pv_remaining,
                 'reason': result.get('reason'),
                 'reason_code': result.get('reason_code'),
                 'price': result.get('current_price'),
+                'sell': result.get('current_sell_price'),
                 'setpoint': result.get('setpoint'),
                 'applied_setpoint': applied_setpoint,
                 'limit_feed_in': result.get('limit_feed_in'),
@@ -3072,6 +3094,7 @@ def _append_history(
         # revenue) to stay comparable with grid-measured actuals.
         f_imp_cost = f_exp_rev = 0.0
         today_f_imp_cost = today_f_exp_rev = 0.0
+        export_value_known = today_export_value_known = True
         slot_duration_h = _num(result.get('slot_duration_h')) or 0.25
         for s in (result.get('schedule') or []):
             try:
@@ -3081,7 +3104,8 @@ def _append_history(
                     continue
                 g = float(s.get('grid_energy') or 0.0) * fraction
                 b = float(s.get('price') or 0.0)
-                sl = float(s.get('sell', b) or b)
+                rate = s.get('sell', b)
+                sl = float(rate) if rate is not None and s.get('export_price_available', True) else None
             except (TypeError, ValueError):
                 continue
             stored = (str(s.get('reason_code', '')).startswith('PV_SURPLUS')
@@ -3093,17 +3117,28 @@ def _append_history(
                 if _slot_day(s) == now.date():
                     today_f_imp_cost += g * b
             elif g < 0:
+                is_today = _slot_day(s) == now.date()
+                if sl is None:
+                    export_value_known = False
+                    if is_today:
+                        today_export_value_known = False
+                    continue
                 f_exp_rev += -g * sl
-                if _slot_day(s) == now.date():
+                if is_today:
                     today_f_exp_rev += -g * sl
-        plan_horizon_net_eur = round(f_exp_rev - f_imp_cost, 4)
+        plan_horizon_net_eur = round(f_exp_rev - f_imp_cost, 4) if export_value_known else None
 
         # Realised net so far today (profit positive) = export reward - import cost.
         _exp_rev = _num(act.get('exp_rev')) or 0.0
         _imp_cost = _num(act.get('imp_cost')) or 0.0
         realized_net_eur = round(_exp_rev - _imp_cost, 4)
-        plan_today_remaining_net_eur = round(today_f_exp_rev - today_f_imp_cost, 4)
-        forecast_day_net_eur = round(realized_net_eur + plan_today_remaining_net_eur, 4)
+        plan_today_remaining_net_eur = (
+            round(today_f_exp_rev - today_f_imp_cost, 4) if today_export_value_known else None
+        )
+        forecast_day_net_eur = (
+            round(realized_net_eur + plan_today_remaining_net_eur, 4)
+            if plan_today_remaining_net_eur is not None else None
+        )
 
         # Actual PV produced so far today (kWh) from the two MPPT daily yields.
         pv_actual_today_kwh = round((_num(STATE.get('c1_daily_yield')) or 0.0)
@@ -3154,7 +3189,7 @@ def _append_history(
             "mode": result.get('mode'),
             "reason_code": result.get('reason_code'),
             "price_buy": result.get('current_price'),
-            "price_sell": sched0.get('sell'),
+            "price_sell": (sched0.get('sell') if sched0.get('export_price_available', True) else None),
             "applied_setpoint_w": applied_setpoint,
             "limit_feed_in": result.get('limit_feed_in'),
             "min_soc_reserve": current_min_soc_reserve(),
@@ -3198,7 +3233,7 @@ def _append_history(
             # calibration can distinguish optimistic export from understated
             # import instead of guessing from a single combined value.
             "forecast_remaining_import_cost_eur": round(today_f_imp_cost, 4),
-            "forecast_remaining_export_reward_eur": round(today_f_exp_rev, 4),
+            "forecast_remaining_export_reward_eur": round(today_f_exp_rev, 4) if today_export_value_known else None,
             "forecast_day_net_eur": forecast_day_net_eur,
             "realized_net_eur": realized_net_eur,
             "planned_ev_kwh": _num(sched0.get('planned_ev_kwh')) or 0.0,
@@ -3382,7 +3417,7 @@ def _settle_prior_slot(
         history_dir = retrieve_setting('HISTORY_DIR') or 'data/history'
         os.makedirs(history_dir, exist_ok=True)
         now = now or _dt.now().astimezone()
-        cur_slot = f"{now.strftime('%Y-%m-%d %H')}:{(now.minute // 15) * 15:02d}"
+        cur_slot = int(now.timestamp()) // 900
         act = today_actuals or {}
 
         def _f(v):
@@ -3447,7 +3482,9 @@ def _settle_prior_slot(
             'reason_code': sched0.get('reason_code') or result.get('reason_code'),
             'predicted_grid_kwh': _f(sched0.get('grid_energy')),
             'price_buy': _f(sched0.get('price')),
-            'price_sell': _f(sched0.get('sell')),
+            'price_sell': (_f(sched0.get('sell'))
+                           if sched0.get('export_price_available', True) else None),
+            'export_price_available': sched0.get('export_price_available', True),
             # Per-slot PV and load the optimizer forecast for this slot, so each
             # settlement pairs prediction vs actual for PV and consumption too.
             'predicted_pv_kwh': _f(sched0.get('pv')),
@@ -3492,15 +3529,20 @@ def _settle_prior_slot(
 
         # A second cycle within the SAME slot: leave the slot-start snapshot in place so
         # the eventual settlement diffs the FULL slot, and emit nothing now.
-        if prev is not None and prev.get('slot_key') == cur_slot:
+        if prev is not None and int(_dt.fromisoformat(prev['ts']).timestamp()) // 900 == cur_slot:
             return
 
         if prev:
-            def _diff(key):
+            same_day = (_dt.fromisoformat(prev['ts']).astimezone(AMSTERDAM).date()
+                        == now.astimezone(AMSTERDAM).date())
+
+            def _diff(key, *, signed=False):
                 a, b = cur.get(key), prev.get(key)
-                if a is None or b is None:
+                if a is None or b is None or (signed and not same_day):
                     return None
                 d = a - b
+                if signed:
+                    return d
                 return d if d >= -1e-6 else None   # negative => midnight reset, unknown
 
             slot_h = float(result.get('slot_duration_h') or 0.25)
@@ -3516,7 +3558,8 @@ def _settle_prior_slot(
                 'recovery' if grid_fresh else 'stale')
 
             imp_kwh, exp_kwh = _diff('day_import_kwh'), _diff('day_export_kwh')
-            imp_cost, exp_rev = _diff('day_import_cost'), _diff('day_export_reward')
+            imp_cost = _diff('day_import_cost', signed=True)
+            exp_rev = _diff('day_export_reward', signed=True)
             pv_kwh = _diff('pv_kwh')
             load_act_wh = _diff('load_actual_wh')   # cumulative Wh delta -> per-slot load
             if load_act_wh is None:
@@ -3608,7 +3651,10 @@ def _settle_prior_slot(
             predicted_net = None
             if pg is not None:
                 # +export revenue (pg<0) / -import cost (pg>0)
-                predicted_net = (-pg * psell) if pg < 0 else (-pg * pbuy)
+                predicted_net = (
+                    None if pg < 0 and not pred.get("export_price_available", True)
+                    else -pg * (psell if pg < 0 else pbuy)
+                )
 
             # Update the persisted battery cost-basis from this slot's measured
             # outcome (grid-charge raises it, PV-charge dilutes it). The optimizer
@@ -3732,6 +3778,37 @@ def _settle_prior_slot(
         os.replace(tmp, _LAST_SLOT_PATH)
     except Exception as e:
         logging.warning(f"AI_ESS: Failed to settle prior slot: {e}")
+
+
+def update_grid_override(enabled, watts=None):
+    """Serialize a manual ownership change with the optimizer's device writes."""
+    from lib.victron_integration import grid_setpoint_writer, manual_grid_setpoint_active
+
+    if not _AI_OPTIMIZER_LOCK.acquire(timeout=3):
+        raise TimeoutError("Optimizer is busy. Try again after the current plan finishes.")
+    try:
+        with grid_setpoint_writer:
+            was_manual = manual_grid_setpoint_active()
+            if enabled and watts is not None:
+                # The writer lock prevents another subsystem from publishing
+                # between this command and recording its manual ownership.
+                ac_power_setpoint(watts=str(float(watts)),
+                                  override_ess_net_mettering=False, manual=True)
+                STATE.set("manual_grid_setpoint_active", True)
+                if not was_manual:
+                    clear_victron_schedules()
+            elif not enabled and was_manual:
+                ac_power_setpoint(watts="0.0", override_ess_net_mettering=False, manual=True)
+                STATE.set("manual_grid_setpoint_active", False)
+            elif enabled and not was_manual:
+                ac_power_setpoint(watts="0.0", override_ess_net_mettering=False)
+            STATE.set("ai_ess_override_enabled", enabled)
+            publish_message("Cerbomoticzgx/system/ai_ess_override_enabled",
+                            message="True" if enabled else "False", retain=True)
+            if enabled:
+                STATE.set("ai_grid_assist", "off")
+    finally:
+        _AI_OPTIMIZER_LOCK.release()
 
 
 def run_ai_optimizer(*, wait_timeout_s=0.0, before_run=None):
@@ -3913,6 +3990,12 @@ def _run_ai_optimizer_once():
             if positive_gaps:
                 slot_duration_h = min(positive_gaps) / 3600.0
 
+        now_epoch = _dt.now(AMSTERDAM).timestamp()
+        if not any(start <= now_epoch < start + slot_duration_h * 3600
+                   for start in (p['start'].timestamp() for p in normalised_slots)):
+            logging.warning("AI_ESS: Current delivery price unavailable; retaining the applied plan.")
+            return
+
         forecast_slots = _forecast_slots_for_optimizer(normalised_slots, slot_duration_h)
         pv_forecast = _build_pv_forecast_by_slot(forecast_slots, slot_duration_h)
         # Keep the learned/base PV branch before weather selection.  The
@@ -4054,7 +4137,7 @@ def _run_ai_optimizer_once():
                 retrieve_setting('NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED'), True)):
             if result.get('limit_feed_in'):
                 limit_grid_feed_in(enabled=True, watts=0)
-            else:
+            elif result.get('limit_feed_in') is False:
                 limit_grid_feed_in(enabled=False)
 
         # Reconcile Victron's independent hardware safety floor. This must not

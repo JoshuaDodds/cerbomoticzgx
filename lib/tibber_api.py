@@ -1,6 +1,8 @@
 import tibber
 import asyncio
 import time
+from lib.ess_tariff import uses_separate_export
+
 import requests
 import json
 import os
@@ -51,6 +53,7 @@ def _account_init_worker(delay: float = 5.0):
 
 client = VictronClient().get_client()
 
+_last_live_sample = (None, None)
 _PRICE_CACHE = {}
 DEFAULT_PRICE_CACHE_PATH = "/dev/shm/cerbo_tibber_price_cache.json"
 
@@ -135,19 +138,20 @@ async def live_measurements(home=None):
         return
 
     last_received = time.time()
-    last_source_timestamp = None
     display_timezone = tz.gettz(retrieve_setting('TIMEZONE') or 'Europe/Amsterdam')
 
     @home.event("live_measurement")
     async def log_accumulated(data):
-        nonlocal last_received, last_source_timestamp
+        nonlocal last_received
+        global _last_live_sample
         try:
             # A replayed/stale provider sample must not reset the watchdog or
             # label old cumulative counters as newly measured.
             ts = parser.isoparse(str(data.timestamp))
             if ts.tzinfo is None or not -30 <= time.time() - ts.timestamp() <= 120:
                 return
-            if last_source_timestamp is not None and ts.timestamp() <= last_source_timestamp:
+            previous_home, previous_timestamp = _last_live_sample
+            if previous_home is home and ts.timestamp() <= previous_timestamp:
                 return
             logging.debug(f"Tibber: Imported: {data.accumulated_consumption or 0.000} kWh / {data.accumulated_cost or 0.00} {data.currency} :: "
                           f"Exported: {data.accumulated_production or 0.000} kWh / {data.accumulated_reward or 0.00} {data.currency} :: "
@@ -166,7 +170,7 @@ async def live_measurements(home=None):
             display_time = ts.astimezone(display_timezone).strftime("%Y-%m-%d %H:%M:%S")
             client.publish("Tibber/home/energy/day/last_update",
                            payload=json.dumps({"value": display_time}), retain=True)
-            last_source_timestamp = ts.timestamp()
+            _last_live_sample = (home, ts.timestamp())
             last_received = time.time()
 
             # Update domoticz
@@ -323,6 +327,7 @@ def _normalise_price_points(points: list) -> list:
         try:
             start_iso = _parse_price_start(start).isoformat()
             normalised.append({
+                **{k: p[k] for k in ("energy", "resolution") if k in p},
                 "start": start_iso,
                 "total": float(p["total"]),
                 "level": p.get("level"),
@@ -452,7 +457,7 @@ def _fetch_price_points_graphql_once(resolution: str) -> list:
     query = (
         "{ viewer { homes { currentSubscription { priceInfo("
         f"resolution: {resolution}"
-        ") { today { total startsAt level } tomorrow { total startsAt level } } } } } }"
+        ") { today { total energy startsAt level } tomorrow { total energy startsAt level } } } } } }"
     )
     try:
         resp = requests.post(
@@ -476,7 +481,10 @@ def _fetch_price_points_graphql_once(resolution: str) -> list:
         points = []
         for bucket in ("today", "tomorrow"):
             for p in (price_info.get(bucket) or []):
-                points.append({"start": p["startsAt"], "total": p["total"], "level": p.get("level")})
+                point = {"start": p["startsAt"], "total": p["total"], "level": p.get("level")}
+                if p.get("energy") is not None:
+                    point.update(energy=p["energy"], resolution=resolution)
+                points.append(point)
         return points
 
     except (requests.RequestException, KeyError, TypeError, ValueError, IndexError) as e:
@@ -542,7 +550,9 @@ def get_all_price_points():
             and not _has_next_day_prices(points)
         ):
             hourly_points = _fetch_price_points_graphql('HOURLY')
-            if hourly_points and _has_next_day_prices(hourly_points):
+            if (hourly_points and _has_next_day_prices(hourly_points)
+                    and not any(uses_separate_export(_parse_price_start(p["start"]))
+                                for p in hourly_points)):
                 logging.warning(
                     "Tibber: next-day quarter-hour prices unavailable after 13:05; using hourly prices for the 48h horizon."
                 )
