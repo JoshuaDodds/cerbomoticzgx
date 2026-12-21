@@ -549,7 +549,9 @@ function renderStatus(plan) {
   updateMobileKeyStat(currentCA(c), soc);
   strip.appendChild(kv(chipFor(currentCA(c)), "", "status-action"));   // action chip is self-explanatory — no label
   strip.appendChild(kv((soc != null ? Number(soc).toFixed(1) : "—") + "%", "battery SoC"));
-  strip.appendChild(kv("€" + Number(price || 0).toFixed(3), "price /kWh", "status-price"));
+  const priceChip = kv(price == null ? "—" : "€" + Number(price).toFixed(3), "price /kWh", "status-price");
+  strip.appendChild(priceChip);
+  bindHeaderTariff(priceChip, plan);
   // Today + Month header chips: signed €, green (+) profit / red (−) loss, no word.
   if (tNet != null) strip.appendChild(kv(netSigned(-tNet), "Today"));   // tNet is cost-positive
   const mtd = plan.mtd_net;
@@ -1463,7 +1465,7 @@ async function loadConfig() {
 
 // Optional view modules (powerflow.js / charts.js). Called defensively so a
 // failure in a module can never break the core dashboard render.
-function powerFlowTariffText(plan, now = Date.now()) {
+function headerTariffText(plan, now = Date.now()) {
   const current = plan?.current;
   const expires = current?.price_valid_until ? Date.parse(current.price_valid_until) : null;
   if (!current || plan.stale || (Number.isFinite(expires) && now >= expires)) {
@@ -1475,12 +1477,34 @@ function powerFlowTariffText(plan, now = Date.now()) {
   return `Buy ${rate(current.price)} · Sell ${rate(sell)}${Number(sell) < 0 ? " (export costs money)" : ""}`;
 }
 
+function bindHeaderTariff(chip, plan) {
+  const tip = el("div", "header-tariff-tooltip");
+  tip.id = "header-tariff-tooltip";
+  tip.setAttribute("role", "tooltip");
+  tip.setAttribute("popover", "manual");
+  chip.tabIndex = 0;
+  chip.setAttribute("aria-describedby", tip.id);
+  chip.appendChild(tip);
+
+  const show = () => {
+    tip.textContent = headerTariffText(plan);
+    tip.showPopover();
+    const rect = chip.getBoundingClientRect();
+    tip.style.top = `${rect.bottom + 5}px`;
+    tip.style.left = `${Math.max(8, Math.min(rect.left, document.documentElement.clientWidth - tip.offsetWidth - 8))}px`;
+  };
+  chip.addEventListener("pointerenter", show);
+  chip.addEventListener("focus", show);
+  chip.addEventListener("pointerleave", () => {
+    if (document.activeElement !== chip) tip.hidePopover();
+  });
+  chip.addEventListener("blur", () => tip.hidePopover());
+  chip.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") tip.hidePopover();
+  });
+}
+
 function safeRenderPowerFlow() {
-  const tariff = $("#powerflow-tariff");
-  if (tariff) {
-    const text = powerFlowTariffText(lastPlan);
-    if (tariff.textContent !== text) tariff.textContent = text;
-  }
   try { if (window.renderPowerFlow) window.renderPowerFlow("powerflow", lastLive, lastPlan); }
   catch (e) { /* isolated: module failure must not affect the rest */ }
 }

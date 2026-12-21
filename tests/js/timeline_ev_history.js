@@ -110,19 +110,19 @@ assert.doesNotMatch(unavailableExport[0], /<span class="cost">/);
 assert.match(unavailableExport[1], /€0\.1000 \/ —/);
 
 assert.strictEqual(
-  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: -.02}})`, context),
+  vm.runInContext(`headerTariffText({current: {price: .10, sell: -.02}})`, context),
   "Buy 10.00¢/kWh · Sell -2.00¢/kWh (export costs money)",
 );
 assert.strictEqual(
-  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: 0}})`, context),
+  vm.runInContext(`headerTariffText({current: {price: .10, sell: 0}})`, context),
   "Buy 10.00¢/kWh · Sell 0.00¢/kWh",
 );
 assert.strictEqual(
-  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: null}})`, context),
+  vm.runInContext(`headerTariffText({current: {price: .10, sell: null}})`, context),
   "Buy 10.00¢/kWh · Sell unavailable",
 );
 assert.strictEqual(
-  vm.runInContext(`powerFlowTariffText({current: {price: .10, sell: 0,
+  vm.runInContext(`headerTariffText({current: {price: .10, sell: 0,
     price_valid_until: "2027-01-01T03:45:00+01:00"}}, Date.parse("2027-01-01T03:45:00+01:00"))`, context),
   "Tariff prices unavailable",
 );
