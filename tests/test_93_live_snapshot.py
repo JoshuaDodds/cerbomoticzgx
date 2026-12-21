@@ -478,3 +478,14 @@ def test_rollover_guard_does_not_hide_a_valid_zero_import_day_after_midnight():
         0.0,
         now=datetime(2026, 7, 27, 12, 0),
     )
+
+
+def test_daily_battery_flows_require_a_complete_current_day_pair():
+    today = datetime.now().astimezone().date()
+    for sample in ("", "2000-01-01|1|2", f"{today}|nan|2", f"{today}|1|-1"):
+        data = _snapshot_with({"battery_day_flows": sample})
+        assert data["batt_charged_today_kwh"] is None
+        assert data["batt_discharged_today_kwh"] is None
+    data = _snapshot_with({"battery_day_flows": f"{today}|2.927|0"})
+    assert data["batt_charged_today_kwh"] == 2.927
+    assert data["batt_discharged_today_kwh"] == 0

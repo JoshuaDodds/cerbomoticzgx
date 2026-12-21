@@ -152,9 +152,9 @@
     // Battery + Solar carry extra BMS/string detail rows, so they're taller than the
     // Grid/AC-Loads cards; the whole stack is scaled to fill H below.
     // evh sized for the EV card's 6 detail rows (SoC/Limit/Amps/ETA/Total/Today) + header + hero,
-    // at the same per-row density as Solar (196/7 rows) / Battery (220/6 natural,
+    // at the same per-row density as Solar (196/7 rows) / Battery (260/5 natural,
     // content-capped below) so fonts stay consistent and rows remain inside their cards.
-    const ch = 104, batth = 220, mph = 100, evh = 162, solh = 196, gash = 54;
+    const ch = 104, batth = 260, mph = 100, evh = 162, solh = 196, gash = 54;
     // AC Loads needs one more hierarchy level than Grid on mobile: live power,
     // house-only day energy, then three phases. Give only that card a small
     // content allowance; the overall diagram height remains unchanged.
@@ -176,7 +176,7 @@
     // because a tall phone gives the overall diagram more room. The row-budget calculation
     // below remains responsible for shrinking safely in shorter embedded viewports.
     const battTop = (nHub + mph / 2 + 26) * sc;
-    const battCardH = Math.min(batth * sc, 190);
+    const battCardH = Math.min(batth * sc, 222);
     const N = {
       grid:  { x: xL, y: ny1 * sc, w: colW, h: ch * sc },
       house: { x: xR, y: (ny1 + 6) * sc, w: colW, h: houseCardH * sc },
@@ -403,17 +403,20 @@
       });
     } else if (key === "batt") {
       s += txt(`pf-batt-temp`, R, y0 + pad + F.title + 1, { size: F.row, fill: "var(--muted)", anchor: "end" }, "");
+      s += txt("pf-batt-today", L, y0 + pad + F.title + 1 + r.h * 0.079,
+        { size: Math.min(F.row * 1.17, r.h * 0.069, (R - L) / 22.2), fill: "var(--muted)" }, "");
       // Hero: SoC% (reduced) with the live charge/discharge power tight underneath —
       // the two headline metrics — then the state word.
-      s += txt(`pf-batt-big`, L, y0 + r.h * (desktopDetailLayout ? 0.37 : 0.33), { size: F.big * 0.82, weight: 700 }, "—");
-      s += txt(`pf-batt-power`, L, y0 + r.h * (desktopDetailLayout ? 0.50 : 0.46), { size: F.big * 0.44, weight: 700, fill: "var(--text)" }, "");
-      s += txt(`pf-batt-state`, L, y0 + r.h * (desktopDetailLayout ? 0.605 : 0.565), { size: F.row, fill: "var(--muted)" }, "");
+      const detailF = Math.min(F.row, r.h * 0.054, r.w * 0.058);
+      s += txt(`pf-batt-big`, L, y0 + r.h * (desktopDetailLayout ? 0.46 : 0.33), { size: F.big * 0.69, weight: 700 }, "—");
+      s += txt(`pf-batt-power`, L, y0 + r.h * (desktopDetailLayout ? 0.55 : 0.46), { size: F.big * 0.34, weight: 700, fill: "var(--text)" }, "");
+      s += txt(`pf-batt-state`, L, y0 + r.h * (desktopDetailLayout ? 0.62 : 0.565), { size: detailF, fill: "var(--muted)" }, "");
       // BMS detail rows (label left / value right); min/max cell temps sit top-right.
       [["Voltage", "pf-batt-volt"], ["Current", "pf-batt-curr"], ["Min / Max (V)", "pf-batt-cells"],
        ["Capacity", "pf-batt-cap"], ["Modules Online", "pf-batt-mods"]].forEach(([lab, id], i) => {
-        const y = y0 + r.h * 0.665 + i * (r.h * 0.072);
-        s += txt(null, L, y, { size: F.row, fill: "var(--muted)" }, lab);
-        s += txt(id, R, y, { size: F.row, anchor: "end" }, "—");
+        const y = y0 + r.h * 0.69 + i * (r.h * 0.066);
+        s += txt(null, L, y, { size: detailF, fill: "var(--muted)" }, lab);
+        s += txt(id, R, y, { size: detailF, anchor: "end" }, "—");
       });
     } else if (key === "inv") {
       s += txt(`pf-inv-big`, L, bigY + 4, { size: F.state, weight: 700 }, "—");
@@ -448,7 +451,7 @@
             ["Updated", "pf-grid-updated-m"]],
     house: [["L1", "pf-house-l1"], ["L2", "pf-house-l2"], ["L3", "pf-house-l3"]],
     batt:  [["Voltage", "pf-batt-volt"], ["Current", "pf-batt-curr"], ["Cells", "pf-batt-cells"],
-            ["Temps", "pf-batt-temps"], ["Capacity", "pf-batt-cap"], ["Modules", "pf-batt-mods"]],
+            ["Capacity", "pf-batt-cap"], ["Modules", "pf-batt-mods"]],
     solar: [["Today", "pf-solar-kwh"], ["Forecast", "pf-solar-forecast"], ["A", "pf-solar-a"],
             ["B", "pf-solar-b"], ["C", "pf-solar-c"], ["Amps", "pf-solar-amps"], ["Surplus", "pf-solar-surplus"]],
     ev:    [["SoC", "pf-ev-soc"], ["Limit", "pf-ev-limit"], ["Amps", "pf-ev-amps"],
@@ -464,18 +467,19 @@
     const bigF = clamp(Math.min(r.h * 0.24, r.w * 0.18), 14, 27);
     const unitF = Math.max(9, bigF * 0.52);
     let rowF = clamp(Math.min(r.h * 0.105, r.w * 0.105), 9, 12.5);
+    const dayF = Math.min(14, (R - L) / 22.2);
     const bottomInset = 3 + Math.max(3, pad * 0.4);
     if (key === "batt" && rows && rows.length) {
-      // Battery has an extra power/state hero above six BMS rows. The diagram itself
+      // Battery has an extra power/state hero between daily totals and BMS rows. The diagram itself
       // scales with viewport height, while width-based font clamps can otherwise stop
       // shrinking and push Capacity/Modules below the card. Budget the row font from the
       // actual remaining height, including text descent and a visible bottom inset.
       const bBig = bigF * 0.86;
-      const fixedHeight = pad + nameF + bBig + 15 + 3 * (rows.length - 1);
+      const fixedHeight = pad + nameF + dayF + 20 + bBig + 3 * (rows.length - 1);
       const batteryRowBudget = (
         r.h - fixedHeight - bottomInset
       ) / (rows.length + 2.25);
-      rowF = Math.max(9, Math.min(rowF, batteryRowBudget));
+      rowF = Math.max(9, Math.min(rowF, batteryRowBudget, (R - L) / 15));
     } else if (rows && rows.length) {
       // All other detailed cards have one headline above their rows. Keep the final
       // Grid/Loads/EV/Solar row inside the border when an embedded viewport is shorter
@@ -510,7 +514,11 @@
     let heroBottom;
     if (key === "batt") {
       const bBig = bigF * 0.86;
-      const bY = y0 + pad + nameF + bBig + 1;
+      const headerY = y0 + pad + nameF;
+      s += txt("pf-batt-temps", R, headerY,
+        { size: Math.min(rowF, (R - L - 17 - nameF * 3.7) / 9), fill: "var(--muted)", anchor: "end" }, "");
+      s += txt("pf-batt-today", L, headerY + dayF + 4, { size: dayF, fill: "var(--muted)" }, "");
+      const bY = headerY + dayF + bBig + 6;
       s += `<text x="${f(L)}" y="${f(bY)}" font-size="${bBig.toFixed(1)}" font-weight="700" fill="var(--text)">`
          + `<tspan id="pf-batt-bignum">—</tspan> `
          + `<tspan id="pf-batt-bigunit" font-size="${(bBig * 0.5).toFixed(1)}" font-weight="600" fill="var(--muted)"></tspan></text>`;
@@ -704,6 +712,8 @@
     big("batt", soc != null ? Math.round(soc) + " %" : "—");
     V["pf-batt-temp"] = live.batt_temp != null && isFinite(Number(live.batt_temp)) ? Math.round(Number(live.batt_temp)) + " °C" : "—";
     V["pf-batt-state"] = battState;
+    const dailyEnergy = value => Number.isFinite(value) ? value.toFixed(2) + " kWh" : "—";
+    V["pf-batt-today"] = `${dailyEnergy(live.batt_charged_today_kwh)} Charged / ${dailyEnergy(live.batt_discharged_today_kwh)} Discharged Today`;
     V["pf-batt-charge"] = chargeWord;
     V["pf-batt-vaw"] = vaw;
     V["pf-batt-volt"] = live.batt_voltage != null && isFinite(Number(live.batt_voltage)) ? Number(live.batt_voltage).toFixed(2) + " V" : "—";

@@ -7,6 +7,7 @@ UI via /api/live so the dashboard can show truly live values instead of only the
 plan snapshot (which updates every optimization cycle).
 """
 import json
+import math
 import os
 import socket
 import threading
@@ -218,6 +219,7 @@ class MqttLive:
             # (Wh). Domoticz's CounterToday for the dedicated ABB EV meter is
             # mirrored into GlobalState in kWh. Their difference is the home's
             # own daily consumption, excluding EV charging.
+            "battery_day_flows": "Cerbomoticzgx/GlobalState/battery_day_flows",
             "load_actual_today_wh": "Cerbomoticzgx/GlobalState/consumption_total_cumulative",
             "ev_actual_today_kwh": "Cerbomoticzgx/GlobalState/ev_today_kwh",
             # Today / tomorrow lowest & highest buy price (cost €/kWh + the hour it
@@ -596,6 +598,12 @@ class MqttLive:
                     "updated_at": updated_at,
                     "age_s": max(0.0, time.time() - updated_at),
                 }
+        out["batt_charged_today_kwh"] = out["batt_discharged_today_kwh"] = None
+        flows = str(vals.get("battery_day_flows", "")).split("|")
+        if len(flows) == 3 and flows[0] == datetime.now().astimezone().date().isoformat():
+            pair = [self._number(v) for v in flows[1:]]
+            if all(v is not None and math.isfinite(v) and v >= 0 for v in pair):
+                out["batt_charged_today_kwh"], out["batt_discharged_today_kwh"] = pair
         out["day_import_kwh"] = _num("day_import_kwh")
         out["day_import_cost"] = _num("day_import_cost")
         out["day_export_kwh"] = _num("day_export_kwh")
