@@ -13,12 +13,19 @@
   function series(plan) {
     const out = [];
     (plan.hours || []).forEach((h) => (h.slots || []).forEach((s) => {
-      const soc = Number(s.soc_end != null ? s.soc_end : s.soc_start);
-      const price = Number(s.price);
-      if (s.time && isFinite(soc) && isFinite(price)) out.push({ t: s.time, soc, price, current: !!s.is_current });
+      const soc = chartNumber(s.soc_end ?? s.soc_start);
+      const price = chartNumber(s.price);
+      const sell = s.export_price_available === false ? null : chartNumber(s.sell);
+      if (s.time) {
+        out.push({ t: s.time, soc, price, sell, current: !!s.is_current });
+      }
     }));
     return out;
   }
+  function chartNumber(value) {
+    return value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
+  }
+
   const X = (i, n) => M.l + (n <= 1 ? 0 : (PW * i) / (n - 1));
   const Ysoc = (v) => M.t + PH - (PH * Math.max(0, Math.min(100, v))) / 100;
   const displayStyle = (on) => on ? "" : ` style="display:none"`;
@@ -32,14 +39,35 @@
     if (pts.length < 2) { box.innerHTML = '<span class="muted">not enough plan data to chart.</span>'; return; }
     const showSoc = box.dataset.showSoc !== "0";
     const showPrice = box.dataset.showPrice !== "0";
+    const showSell = box.dataset.showSell !== "0";
     const n = pts.length;
-    const prices = pts.map((p) => p.price);
-    const pMin = Math.min(...prices), pMax = Math.max(...prices), pSpan = (pMax - pMin) || 1;
+    const prices = pts.flatMap((p) => [p.price, p.sell]).filter((value) => value != null);
+    let pMin = prices.length ? Math.min(...prices) : 0;
+    let pMax = prices.length ? Math.max(...prices) : 0;
+    if (pMax === pMin) {
+      pMin -= 0.01;
+      pMax += 0.01;
+    }
+    const pSpan = pMax - pMin;
     const Yp = (v) => M.t + PH - (PH * (v - pMin)) / pSpan;
 
-    const socLine = pts.map((p, i) => `${i ? "L" : "M"}${X(i, n).toFixed(1)},${Ysoc(p.soc).toFixed(1)}`).join(" ");
-    const socArea = `${socLine} L${X(n - 1, n).toFixed(1)},${(M.t + PH).toFixed(1)} L${X(0, n).toFixed(1)},${(M.t + PH).toFixed(1)} Z`;
-    const priceLine = pts.map((p, i) => `${i ? "L" : "M"}${X(i, n).toFixed(1)},${Yp(p.price).toFixed(1)}`).join(" ");
+    const segments = (key, y) => {
+      const paths = [];
+      let segment = null;
+      pts.forEach((point, index) => {
+        if (point[key] == null) { segment = null; return; }
+        if (!segment) { segment = []; paths.push(segment); }
+        segment.push({ x: X(index, n).toFixed(1), y: y(point[key]).toFixed(1) });
+      });
+      return paths;
+    };
+    const contour = (points) => points.map(({ x, y }, i) => `${i ? "L" : "M"}${x},${y}`).join(" ");
+    const socSegments = segments("soc", Ysoc);
+    const socLine = socSegments.map(contour).join(" ");
+    const socArea = socSegments.map((points) =>
+      `${contour(points)} L${points.at(-1).x},${M.t + PH} L${points[0].x},${M.t + PH} Z`
+    ).join(" ");
+    const rateLine = (key) => segments(key, Yp).map(contour).join(" ");
 
     let grid = "";
     [0, 25, 50, 75, 100].forEach((g) => {
@@ -47,7 +75,7 @@
       grid += `<line x1="${M.l}" y1="${yy}" x2="${M.l + PW}" y2="${yy}" stroke="var(--line)" stroke-width="1"/>`;
       grid += `<text x="${M.l - 7}" y="${(Ysoc(g) + 3).toFixed(1)}" text-anchor="end" font-size="11" fill="var(--muted)">${g}%</text>`;
     });
-    [pMin, (pMin + pMax) / 2, pMax].forEach((v) => {
+    (prices.length ? [pMin, (pMin + pMax) / 2, pMax] : []).forEach((v) => {
       grid += `<text x="${M.l + PW + 7}" y="${(Yp(v) + 3).toFixed(1)}" text-anchor="start" font-size="11" fill="var(--muted)">€${v.toFixed(2)}</text>`;
     });
     let xticks = "", nowMark = "", lastHour = null;
@@ -66,18 +94,20 @@
     });
 
     box.innerHTML = `
-      <svg viewBox="0 0 ${VB_W} ${VB_H}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="SoC and price across the horizon">
+      <svg viewBox="0 0 ${VB_W} ${VB_H}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Battery SoC &amp; Energy Prices">
         <defs><linearGradient id="socFill" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="var(--sell)" stop-opacity="0.35"/>
           <stop offset="100%" stop-color="var(--sell)" stop-opacity="0.02"/>
         </linearGradient></defs>
         ${grid}${xticks}${nowMark}
         <path class="horizon-soc-area" d="${socArea}" fill="url(#socFill)" stroke="none"${displayStyle(showSoc)}/>
-        <path class="horizon-price-line" d="${priceLine}" fill="none" stroke="var(--buy)" stroke-width="1.8" opacity="0.9"${displayStyle(showPrice)}/>
+        <path class="horizon-price-line" d="${rateLine("price")}" fill="none" stroke="var(--buy)" stroke-width="1.8" opacity="0.9"${displayStyle(showPrice)}/>
+        <path class="horizon-sell-line" d="${rateLine("sell")}" fill="none" stroke="var(--retain)" stroke-width="1.8" stroke-dasharray="5 3"${displayStyle(showSell)}/>
         <path class="horizon-soc-line" d="${socLine}" fill="none" stroke="var(--sell)" stroke-width="2.6"${displayStyle(showSoc)}/>
         <g id="hc-hover" style="display:none; pointer-events:none">
           <line id="hc-hline" x1="0" x2="0" y1="${M.t}" y2="${(M.t + PH).toFixed(1)}" stroke="var(--buy)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7"/>
           <circle id="hc-hdot" r="4.5" fill="var(--buy)" stroke="#0b0f14" stroke-width="1.5"${displayStyle(showPrice)}/>
+          <circle id="hc-sell-dot" r="4.5" fill="var(--retain)" stroke="#0b0f14" stroke-width="1.5"${displayStyle(showSell)}/>
           <circle id="hc-sdot" r="4.5" fill="var(--sell)" stroke="#0b0f14" stroke-width="1.5"${displayStyle(showSoc)}/>
         </g>
         <rect x="${M.l}" y="${M.t}" width="${PW}" height="${PH}" fill="transparent" id="hc-hit"/>
@@ -85,9 +115,10 @@
       <div class="chart-legend muted">
         <span class="legend-toggle${offClass(showSoc)}" data-horizon-toggle="soc"><span class="swatch" style="background:var(--sell)"></span> Battery SoC (%)</span>
         <span class="legend-toggle${offClass(showPrice)}" data-horizon-toggle="price"><span class="swatch" style="background:var(--buy)"></span> Buy price (€/kWh)</span>
+        <span class="legend-toggle${offClass(showSell)}" data-horizon-toggle="sell"><span class="swatch" style="background:var(--retain)"></span> Sell price (€/kWh)</span>
       </div>`;
 
-    // ---- hover tooltip: nearest slot's buy price (+ SoC) ----
+    // ---- hover tooltip: nearest slot's energy prices and SoC ----
     const svg = box.querySelector("svg");
     if (!svg) return;
     box.style.position = "relative";
@@ -98,6 +129,7 @@
     const hover = svg.querySelector("#hc-hover");
     const hline = svg.querySelector("#hc-hline");
     const hdot = svg.querySelector("#hc-hdot");
+    const sellDot = svg.querySelector("#hc-sell-dot");
     const sdot = svg.querySelector("#hc-sdot");
 
     const dayLabel = (iso) => {
@@ -121,14 +153,23 @@
     const onMove = (e) => {
       const i = idxFromEvent(e);
       if (i < 0) { hover.style.display = "none"; tip.style.display = "none"; return; }
-      const p = pts[i], x = X(i, n), yPrice = Yp(p.price);
+      const p = pts[i], x = X(i, n);
       hline.setAttribute("x1", x.toFixed(1)); hline.setAttribute("x2", x.toFixed(1));
-      hdot.setAttribute("cx", x.toFixed(1)); hdot.setAttribute("cy", yPrice.toFixed(1));
-      sdot.setAttribute("cx", x.toFixed(1)); sdot.setAttribute("cy", Ysoc(p.soc).toFixed(1));
+      const markPoint = (dot, value, visible, y) => {
+        dot.style.display = visible && value != null ? "" : "none";
+        if (value == null) return;
+        dot.setAttribute("cx", x.toFixed(1));
+        dot.setAttribute("cy", y(value).toFixed(1));
+      };
+      markPoint(hdot, p.price, showPrice, Yp);
+      markPoint(sellDot, p.sell, showSell, Yp);
+      markPoint(sdot, p.soc, showSoc, Ysoc);
       hover.style.display = "";
+      const priceText = (value) => value == null ? "—" : `€${value.toFixed(3)} /kWh`;
       tip.innerHTML = `<b>${dayLabel(p.t)} ${p.t.slice(11, 16)}</b>`
-        + (showPrice ? `<span>€${p.price.toFixed(3)} /kWh</span>` : "")
-        + (showSoc ? `<span>${Math.round(p.soc)}% SoC</span>` : "");
+        + (showPrice ? `<span>Buy ${priceText(p.price)}</span>` : "")
+        + (showSell ? `<span>Sell ${priceText(p.sell)}</span>` : "")
+        + (showSoc ? `<span>${p.soc == null ? "—" : Math.round(p.soc) + "%"} SoC</span>` : "");
       tip.style.display = "block";
       const br = box.getBoundingClientRect();
       const tw = tip.offsetWidth, th = tip.offsetHeight;
@@ -150,6 +191,7 @@
     if (!box) return;
     if (which === "soc") box.dataset.showSoc = box.dataset.showSoc === "0" ? "1" : "0";
     if (which === "price") box.dataset.showPrice = box.dataset.showPrice === "0" ? "1" : "0";
+    if (which === "sell") box.dataset.showSell = box.dataset.showSell === "0" ? "1" : "0";
     window.renderHorizonChart(containerId, plan);
   }
   window.toggleHorizonSeries = toggleHorizonSeries;
