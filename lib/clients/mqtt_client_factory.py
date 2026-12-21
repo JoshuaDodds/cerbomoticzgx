@@ -6,6 +6,7 @@ import paho.mqtt.client as mqtt
 
 from lib.constants import retrieve_mqtt_subcribed_topics, logging, DzEndpoints, mosquittoEndpoint, systemId0
 from lib.domoticz_updater import domoticz_update
+from lib import ess_execution
 
 class VictronClient:
     """
@@ -75,7 +76,9 @@ class VictronClient:
 
         self._start_keepalive()
 
-        for topic in retrieve_mqtt_subcribed_topics():
+        topics = set(retrieve_mqtt_subcribed_topics())
+        topics.update(f"N/{systemId0}/{path}" for path in ess_execution.DEVICE_PATHS.values())
+        for topic in sorted(topics):
             if _client.subscribe(topic):
                 logging.info(f"MQTT Client Subscribed to: {topic}")
 
@@ -104,12 +107,16 @@ class VictronClient:
                 logging.debug(logmsg)
 
                 if topic and value is not None:
+                    prefix = f"N/{systemId0}/"
+                    if topic.startswith(prefix):
+                        ess_execution.observe(topic[len(prefix):], value,
+                                              retained=bool(getattr(msg, 'retain', False)))
+                    # Local telemetry must be dispatched even if forwarding to
+                    # the optional dashboard fails.
+                    Event(topic, value, logmsg).dispatch()
                     # capture and dispatch events which should update Domoticz
                     if topic in DzEndpoints['system0']:
                         domoticz_update(topic, value, logmsg)
-
-                    # capture and dispatch all events to the event handler
-                    Event(topic, value, logmsg).dispatch()
 
             except Exception as E:
                 logging.info(f"mqtt_client_factory: error processing new message: {E}")

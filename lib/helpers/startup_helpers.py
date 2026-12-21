@@ -15,15 +15,18 @@ from lib.energy_broker import (
 STATE = GlobalStateClient()
 
 
-def restore_and_publish(key, default=None, retain=True):
-    value = (
-        retrieve_message(key)
-        or STATE.get(key)
-        or retrieve_setting(key.upper())
-        or default
-    )
-    publish_message(topic=f"Cerbomoticzgx/system/{key}", message=value, retain=retain)
+def restore_and_publish(key, default=None, retain=True, topic=None):
+    """Restore the canonical retained control value, including explicit False/0."""
+    topic = topic or f"Cerbomoticzgx/system/{key}"
+    value = retrieve_message(topic)
+    if value is None and STATE.has(key):
+        value = STATE.get(key)
+    if value is None:
+        value = retrieve_setting(key.upper())
+    if value is None:
+        value = default
     STATE.set(key, value)
+    publish_message(topic=topic, message=value, retain=retain)
     return value
 
 

@@ -45,6 +45,8 @@ context.window.renderPowerFlow("powerflow", {
   connected: true,
   grid_w: 16000,
   batt_w: 0,
+  batt_charged_today_kwh: 2.927,
+  batt_discharged_today_kwh: 0.898,
   pv_w: 0,
   load_w: 17000,
   load_l1: 5700,
@@ -63,3 +65,4 @@ assert.strictEqual(node("#pf-house-l2").textContent, "317 W");
 assert.strictEqual(node("#pf-house-l3").textContent, "317 W");
 
 console.log("powerflow AC Loads card excludes separately metered EV power: PASS");
+assert.strictEqual(node("#pf-batt-today").textContent, "2.93 kWh Charged / 0.90 kWh Discharged Today");

@@ -88,7 +88,8 @@ def domoticz_update(topic, value, logmsg):
     # It's an update from the victron integration
     if systemId0 in topic:
         try:
-            _response = http.request('GET', f"{DzEndpoints['system0'][topic]}{value}")
+            _response = http.request('GET', f"{DzEndpoints['system0'][topic]}{value}",
+                                     timeout=urllib3.Timeout(connect=2, read=5), retries=False)
             handle_response(_response, logmsg, topic)
 
         except Exception as E:
@@ -97,7 +98,8 @@ def domoticz_update(topic, value, logmsg):
     # It's an update from the Tesla integration
     else:
         try:
-            _response = http.request('GET', f"{DzEndpoints['vehicle0'][topic]}{value}")
+            _response = http.request('GET', f"{DzEndpoints['vehicle0'][topic]}{value}",
+                                     timeout=urllib3.Timeout(connect=2, read=5), retries=False)
             handle_response(_response, logmsg, topic)
 
         except Exception as E:

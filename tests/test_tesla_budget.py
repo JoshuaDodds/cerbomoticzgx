@@ -83,7 +83,8 @@ def test_streaming_cost_contributes_to_monthly_guard(tmp_path):
 
 def test_daily_runaway_breaker_caps_a_stuck_loop(tmp_path):
     # Even well under the monthly ceiling, a stuck loop can't exceed the per-day cap.
-    b = _budget(tmp_path, caps=tb.DEFAULT_DAILY_CAPS)
+    b = _budget(tmp_path, caps=tb.DEFAULT_DAILY_CAPS,
+                clock=lambda: datetime(2026, 7, 1, tzinfo=timezone.utc))
     n = 0
     while b.spend("command") and n <= 100_000:
         n += 1
@@ -334,3 +335,49 @@ def test_concurrent_spend_and_signal_bump_do_not_lose_updates(tmp_path):
     snap = tb.usage_snapshot(path)
     assert snap["categories"]["data"]["count"] == n_spends
     assert snap["streaming"]["count"] == n_bumps
+
+
+def test_midmonth_unused_credit_expands_command_cap_after_restart(tmp_path):
+    now = lambda: datetime(2026, 11, 16, 20, tzinfo=timezone.utc)
+    b = _budget(tmp_path, clock=now)
+    d = b._load()
+    d['counts'] = {'command': 300, 'data': 40, 'wake': 1}
+    d['month_counts'] = dict(d['counts'])
+    b._save(d)
+    assert b.allow('command') is True
+    assert b.spend('command') is True
+    assert b.snapshot()['caps']['command'] == 1300
+    restarted = _budget(tmp_path, clock=now)
+    assert restarted.snapshot()['counts']['command'] == 301
+    assert restarted.allow('command') is True
+
+
+def test_streaming_spend_removes_carry_forward_headroom(tmp_path):
+    b = _budget(tmp_path, clock=lambda: datetime(2026, 11, 16, tzinfo=timezone.utc))
+    d = b._load()
+    d['counts'] = {'command': 300}
+    d['month_counts'] = {'command': 300, 'signals': 750000}  # $5 stream usage
+    b._save(d)
+    assert b.snapshot()['caps']['command'] == 300
+    assert b.allow('command') is False
+    assert b.spend('command') is False
+
+
+def test_carry_forward_respects_combined_daily_dollar_ceiling_and_safety_stop(tmp_path):
+    b = _budget(tmp_path, clock=lambda: datetime(2026, 11, 16, tzinfo=timezone.utc))
+    d = b._load()
+    d['counts'] = {'command': 1300, 'data': 150, 'wake': 20}  # $2 total
+    d['month_counts'] = dict(d['counts'])
+    b._save(d)
+    assert b.spend('command') is False
+    assert b.allow('wake') is False
+    assert b.spend('wake', critical=True) is True
+
+
+def test_credit_accrual_uses_actual_calendar_month_and_preserves_explicit_cap(tmp_path):
+    b = _budget(tmp_path, clock=lambda: datetime(2026, 2, 2, tzinfo=timezone.utc))
+    assert b.snapshot()['caps']['command'] == 300 + int((9.75 / 28) / .001)
+    explicit = tb.TeslaBudget(caps={'command': 10, 'data': 0, 'wake': 0},
+                             state_path=str(tmp_path/'explicit.json'),
+                             clock=lambda: datetime(2026, 2, 28, tzinfo=timezone.utc))
+    assert explicit.snapshot()['caps']['command'] == 10

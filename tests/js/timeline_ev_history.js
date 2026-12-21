@@ -68,3 +68,23 @@ const intervalTiming = vm.runInContext(
 assert.match(intervalTiming, /Energy measured during 11:45–12:00; exact start\/stop was not recorded/);
 
 console.log("timeline EV history rendering: PASS");
+
+vm.runInContext(`document.createElement = () => ({
+  style: {}, innerHTML: "", addEventListener() {}
+})`, context);
+const gapRow = vm.runInContext(`makeSlotRow({
+  time: "2026-11-23T08:43:46+01:00", settled: true, incomplete: true,
+  control_action: "UNKNOWN", price: .4, grid_energy: null,
+  actual_cost: null, actual_reward: null, soc_start: null, soc_end: null,
+  reason: "Measurement gap"
+})[0].innerHTML`, context);
+assert.match(gapRow, /UNKNOWN/);
+assert.doesNotMatch(gapRow, /0\.00|5→46|cost<\/span>/);
+
+const noForecast = `({available: true, day_summary: {days: [{
+  is_today: true, forecast_available: false, net: 21.827,
+  actual: {import_cost: 21.827, export_rev: 0}
+}]}})`;
+assert.strictEqual(vm.runInContext(`todayNet(${noForecast})`, context), 21.827);
+assert.strictEqual(vm.runInContext(`todayRunningNet(${noForecast})`, context), 21.827);
+assert.strictEqual(vm.runInContext(`todayForecastedNet(${noForecast})`, context), null);

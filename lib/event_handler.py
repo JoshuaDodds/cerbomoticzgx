@@ -123,9 +123,8 @@ class Event:
 
         if _value == "True":
             _pid = os.getpid()
-            publish_message("Cerbomoticzgx/system/shutdown", message="True", retain=True)
-            logging.info(f"lib.event_handler: received shutdown message from broker. Sending SIGKILL to PID {_pid}...")
-            os.kill(_pid, signal.SIGKILL)
+            logging.info(f"lib.event_handler: received shutdown message from broker. Sending SIGTERM to PID {_pid}...")
+            os.kill(_pid, signal.SIGTERM)
         else:
             logging.info(f"lib.event_handler: received invalid message \"{_value}\" from broker on shutdown topic. Ignoring.")
 
@@ -160,6 +159,12 @@ class Event:
     def tesla_power(self):
         _value = round(self.value)
         self.gs_client.set("tesla_power_updated_at", time.time())
+        self.adjust_ac_out_power()
+        publish_message("Tesla/vehicle0/charging_watts", message=f"{_value}", retain=True)
+        publish_message("Tesla/vehicle0/Ac/tesla_load", message=f"{_value}", retain=True)
+
+    def tesla_abb_power(self):
+        """Keep historical charge transitions tied to the ABB meter."""
         try:
             record_ev_power_observation(
                 self.value,
@@ -171,9 +176,6 @@ class Event:
             logging.warning(
                 f"EvCharger: unable to record ABB power transition: {e}"
             )
-        self.adjust_ac_out_power()
-        publish_message("Tesla/vehicle0/charging_watts", message=f"{_value}", retain=True)
-        publish_message("Tesla/vehicle0/Ac/tesla_load", message=f"{_value}", retain=True)
 
     def ac_out_power(self):
         manage_grid_usage_based_on_current_price(price=self.gs_client.get('tibber_price_now'), power=int(self.value))
@@ -214,12 +216,15 @@ class Event:
         logging.info(f"Grid assisted charging toggled to {grid_import_state}")
 
     def tesla_l1_current(self):
+        self.gs_client.set("tesla_l1_current_updated_at", time.time())
         self.update_charging_amp_totals()
 
     def tesla_l2_current(self):
+        self.gs_client.set("tesla_l2_current_updated_at", time.time())
         self.update_charging_amp_totals()
 
     def tesla_l3_current(self):
+        self.gs_client.set("tesla_l3_current_updated_at", time.time())
         self.update_charging_amp_totals()
 
     def tesla_plug_status(self):

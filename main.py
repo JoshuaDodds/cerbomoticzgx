@@ -1,8 +1,10 @@
 import json
+import signal
 import threading
 import time
 import asyncio
 
+from lib import evcs_balance
 from lib.helpers.startup_helpers import restore_and_publish, apply_energy_broker_logic
 from lib.constants import logging
 from lib.config_retrieval import retrieve_setting
@@ -121,6 +123,12 @@ def sync_tasks_start():
 def shutdown():
     logging.info("main(): Cleaning up and exiting...")
 
+    if evcs_balance.controller is not None:
+        try:
+            evcs_balance.controller.close()
+        except (RuntimeError, ValueError, OSError) as exc:
+            logging.error("EVCS exit limit could not be confirmed: %s", exc)
+
     if retrieve_setting('VICTRON_OPTIMIZED_CHARGING') == '1':
         restore_default_battery_max_voltage()
 
@@ -165,17 +173,8 @@ def init():
         )
 
 
-def post_startup():
-    global _ONECTA_MONITOR_THREAD
-    time.sleep(1)
-
-    if HOME_CONNECT_APPLIANCE_SCHEDULING:
-        logging.info(f"HomeConnect Appliance Scheduling module is enabled.")
-    else:
-        logging.info(f"HomeConnect Appliance Scheduling module is disabled.")
-
-    logging.info(f"post_startup() actions executing...")
-
+def _restore_control_state():
+    """Restore operator authority before starting any energy-control worker."""
     # Re-apply state/configuration from previous run or sane defaults
     logging.info(f"post_startup(): Re-storing previous state if available...")
 
@@ -186,7 +185,24 @@ def post_startup():
     restore_and_publish('ai_ess_override_enabled', default=False)
     restore_and_publish('grid_charging_enabled', default=False)
     restore_and_publish('grid_charging_enabled_by_price', default=False)
-    restore_and_publish('ev_charge_requested', default=False)
+    restore_and_publish('ev_charge_requested', default=False,
+                        topic='Tesla/vehicle0/control/charge_requested')
+    restore_and_publish('ev_charge_requested_at', default=0,
+                        topic='Cerbomoticzgx/GlobalState/ev_charge_requested_at')
+    restore_and_publish('vehicle_stop_requested', default=False,
+                        topic='Cerbomoticzgx/GlobalState/vehicle_stop_requested')
+
+
+def post_startup():
+    global _ONECTA_MONITOR_THREAD
+    time.sleep(1)
+
+    if HOME_CONNECT_APPLIANCE_SCHEDULING:
+        logging.info(f"HomeConnect Appliance Scheduling module is enabled.")
+    else:
+        logging.info(f"HomeConnect Appliance Scheduling module is disabled.")
+
+    logging.info(f"post_startup() actions executing...")
 
     # Start the read-only dashboard EARLY (if enabled), BEFORE any network-bound
     # pricing/forecast work, so the web server is available immediately and can
@@ -243,13 +259,29 @@ def post_startup():
     logging.info(f"post_startup() actions complete. v{retrieve_setting('VERSION')} Initialization complete.")
 
 
+def _terminate(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit
+
+
 def main():
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         init()
 
         # Begin the non-blocking pushed-state subscription before any controller
         # can infer vehicle state or issue a Tesla command.
         _start_tesla_telemetry_bridge()
+
+        _restore_control_state()
+
+        if ACTIVE_MODULES[0]['sync'].get('ev_charge_controller'):
+            from lib.constants import systemId0, mosquittoEndpoint
+            if systemId0 and mosquittoEndpoint:
+                evcs_balance.controller = evcs_balance.Balancer(
+                    systemId0, is_truthy(retrieve_setting("EVCS_LOAD_BALANCING_ENABLED")),
+                    EvCharger._smart_installation_ceiling())
+                evcs_balance.controller.start(mosquittoEndpoint)
 
         # start sync tasks
         sync_tasks_start()
@@ -261,24 +293,22 @@ def main():
 
         elif ACTIVE_MODULES[0]['async']['mqtt_client'] and ACTIVE_MODULES[0]['async']['tibber_api']:
             mqtt_loop = asyncio.new_event_loop()
-            mqtt_thread = threading.Thread(target=mqtt_client, args=(mqtt_loop,))
+            mqtt_thread = threading.Thread(target=mqtt_client, args=(mqtt_loop,), daemon=True)
             mqtt_thread.start()
 
         if ACTIVE_MODULES[0]['async']['tibber_api']:
             post_startup()
             # The live feed blocks & acts as the parent pid of the service. A
             # transient Tibber transport error must not hard-crash the whole
-            # controller, so retry with exponential backoff instead of a single
-            # retry. Recoverable transport errors are handled inside
-            # live_measurements() (which requests a supervised restart); this loop
-            # is the safety net for anything that still bubbles up.
+            # controller, so retry with exponential backoff. A measurement-silence
+            # watchdog also returns control here; reconnect only the Tibber feed,
+            # leaving ESS/MQTT supervision running.
             backoff = 5.0
             while True:
                 started = time.monotonic()
                 try:
                     asyncio.run(live_measurements())
-                    # A clean return means a handled transport error requested a
-                    # restart; loop to re-establish the feed.
+                    # Re-establish a cleanly ended subscription as well.
                     logging.warning("Tibber: live feed ended; re-establishing in %.0fs...", backoff)
                 except (KeyboardInterrupt, SystemExit):
                     raise
@@ -293,6 +323,9 @@ def main():
                 backoff = min(backoff * 2.0, 60.0)
 
     except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         shutdown()
 
 

@@ -781,6 +781,9 @@ class TeslaApi:
                 name, elapsed_ms, audit_detail, normalized_reason,
             )
             return True, (normalized_reason if preserve_accepted_reason else 'ok')
+        if name == "charge_start" and response.status_code == 200 and normalized_reason == "complete":
+            logging.info("EvCharger [Tesla API]: vehicle reports charging complete.")
+            return False, "complete"
         # Not "failed" per se — the command wasn't delivered. Whether that matters depends on the
         # caller (e.g. an asleep bus on charge_stop just means the car isn't charging).
         logging.warning(
@@ -1060,9 +1063,11 @@ class TeslaApi:
         self.update_mqtt_and_domoticz()
 
     def start_charge_robust(self):
-        """Start charging with the same asleep-bus escalation as stop. Returns 'ok'|'network'|'failed'."""
+        """Start charging, distinguishing an already complete battery from failure."""
         ok, cat = self._command_with_wake_escalation(
             'charge_start', error_msg="start charge")
+        if cat == "complete":
+            return "complete"
         if ok:
             self._on_charge_started()
             return 'ok'

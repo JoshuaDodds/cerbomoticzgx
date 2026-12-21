@@ -86,9 +86,9 @@ def _soc(value, field_name: str) -> float:
 
 def _target_soc(value) -> float:
     try:
-        return _number(value, "target_soc", minimum=50.0, maximum=100.0)
+        return _number(value, "target_soc", minimum=1.0, maximum=100.0)
     except ValueError as exc:
-        raise ValueError("target_soc SoC must be between 50 and 100") from exc
+        raise ValueError("target_soc SoC must be between 1 and 100") from exc
 
 
 def _elapsed_add(value: datetime, *, seconds: float) -> datetime:
@@ -402,6 +402,9 @@ def tesla_schedule_window(plan, *, now=None) -> dict | None:
     truth for what the Tesla app should show.
     """
     if not isinstance(plan, Mapping):
+        return None
+    # The vehicle cannot enforce a local goal below its own 50% minimum.
+    if plan.get("target_soc") is not None and _target_soc(plan["target_soc"]) < 50:
         return None
 
     def parsed(value):
@@ -961,8 +964,10 @@ def _serialise_slots(selected):
             operation_duration_h = min(
                 available_duration_h, energy / safe_power)
         requested_power = energy / max(_EPSILON, operation_duration_h)
+        # A replan keeps the tariff boundary as its slot key, but only
+        # remaining minutes are available. Anchor the tail at the real end.
         end_dt = _elapsed_add(
-            slot["start_dt"], seconds=operation_duration_h * 3600.0)
+            slot["end_dt"], seconds=(operation_duration_h - available_duration_h) * 3600.0)
         known_unit_cost = (
             costing["estimated_cost"] / energy
             if costing["estimated_cost"] is not None else None
@@ -1358,6 +1363,7 @@ def plan_charge(
                 model.run_now_requested_at.isoformat()
                 if model.run_now_requested_at is not None else None
             ),
+            "run_now_grid_assist_owned": model.run_now_grid_assist_owned,
         },
         "active": True,
         "active_job": True,

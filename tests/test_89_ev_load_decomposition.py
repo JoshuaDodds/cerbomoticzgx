@@ -1,3 +1,4 @@
+import pytest
 """Regression tests for measured EV/base-load classification and safe learning."""
 from pathlib import Path
 import sys
@@ -54,11 +55,30 @@ class DummyState:
 # L1: ABB meter topic contract
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _isolate_settlement_cost_basis(monkeypatch, tmp_path):
+    # A DEV test must never update the running controller's accounting file.
+    from lib import ess_cost_basis
+    monkeypatch.setattr(ess_cost_basis, '_path', lambda: str(tmp_path / 'isolated-basis.json'))
+
+
+def _settle_with_fresh_grid(result, **kwargs):
+    energy_broker.STATE.set('tibber_last_update', kwargs['now'].isoformat())
+    return energy_broker._settle_prior_slot(result, **kwargs)
+
+
 def test_abb_phase_current_topics_use_ac_hierarchy():
     topics = constants.Topics["system0"]
+    assert topics["tesla_power"].endswith("/evcharger/40/Ac/Power")
+    assert topics["tesla_abb_power"].endswith("/acload/42/Ac/Power")
+    assert topics["tesla_charge_energy_forward"].endswith(
+        "/acload/42/Ac/Energy/Forward"
+    )
+    assert topics["tesla_abb_power"] in constants.DzEndpoints["system0"]
+    assert topics["tesla_power"] not in constants.DzEndpoints["system0"]
     for phase in (1, 2, 3):
         assert topics[f"tesla_l{phase}_current"].endswith(
-            f"/evcharger/42/Ac/L{phase}/Current"
+            f"/acload/42/Ac/L{phase}/Current"
         )
 
 
@@ -276,6 +296,9 @@ def test_cycle_history_records_projected_final_net_for_current_day(monkeypatch, 
         applied_setpoint=-1000,
         today_actuals={"imp_cost": 2.0, "exp_rev": 1.0},
         realized_power={},
+        # This test asserts a full, not-yet-elapsed current slot.  Production
+        # passes its real cycle timestamp, which clips an already active slot.
+        now=now,
     )
 
     path = next(tmp_path.glob("ess-*.ndjson"))
@@ -286,6 +309,54 @@ def test_cycle_history_records_projected_final_net_for_current_day(monkeypatch, 
     assert rec["forecast_remaining_import_cost_eur"] == 0.0
     assert rec["forecast_remaining_export_reward_eur"] == 0.6
     assert rec["plan_horizon_net_eur"] == -4.4
+
+
+def test_cycle_history_only_books_unelapsed_current_slot_economics(monkeypatch, tmp_path):
+    """Avoid double-counting the active BUY/SELL slot with live daily counters."""
+    now = datetime.now().astimezone().replace(
+        hour=14, minute=5, second=0, microsecond=0
+    )
+    slot_start = now.replace(minute=0)
+    monkeypatch.setattr(energy_broker, "retrieve_setting",
+                        lambda name: str(tmp_path) if name == "HISTORY_DIR" else None)
+    monkeypatch.setattr(energy_broker, "STATE", DummyState({}))
+    result = {
+        "slot_duration_h": 0.25,
+        "schedule": [
+            {
+                "time": slot_start, "grid_energy": 3.75,
+                "price": 0.20, "sell": 0.20, "reason_code": "GRID_CHARGE",
+                "soc_start": 50,
+            },
+            {
+                "time": slot_start, "grid_energy": -3.75,
+                "price": 0.30, "sell": 0.30, "reason_code": "PRICE_PEAK",
+                "soc_start": 50,
+            },
+        ],
+        "control_action": "BUY",
+        "mode": "buy",
+        "reason_code": "GRID_CHARGE",
+        "current_price": 0.20,
+        "weather_context": {},
+    }
+
+    energy_broker._append_history(
+        result,
+        batt_soc=50,
+        applied_setpoint=0,
+        today_actuals={"imp_cost": 1.0, "exp_rev": 0.5},
+        realized_power={},
+        now=now,
+    )
+
+    path = next(tmp_path.glob("ess-*.ndjson"))
+    rec = json.loads(path.read_text().splitlines()[-1])
+    # Ten minutes remain, so each 3.75 kWh plan row contributes 2.5 kWh only.
+    assert rec["forecast_remaining_import_cost_eur"] == 0.5
+    assert rec["forecast_remaining_export_reward_eur"] == 0.75
+    assert rec["plan_today_remaining_net_eur"] == 0.25
+    assert rec["forecast_day_net_eur"] == -0.25
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +384,7 @@ def test_settlement_splits_ev_and_base(monkeypatch, tmp_path):
                 "slot_duration_h": 0.25, "control_action": "IDLE", "weather_context": {}}
 
     t0 = datetime(2026, 7, 16, 12, 0, 0).astimezone()
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         _result(), batt_soc=50.0,
         today_actuals={"imp_kwh": 10.0, "imp_cost": 2.0}, now=t0)
 
@@ -322,7 +393,7 @@ def test_settlement_splits_ev_and_base(monkeypatch, tmp_path):
     state.set("tesla_charge_energy_forward", 102.8)
     state.set("tesla_soc", 64.0)
     t1 = t0 + timedelta(minutes=15)
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         _result(), batt_soc=50.0,
         today_actuals={"imp_kwh": 12.0, "imp_cost": 2.5}, now=t1)
 
@@ -356,11 +427,11 @@ def test_settlement_base_clamped_non_negative(monkeypatch, tmp_path):
                          "price": 0.2, "sell": 0.2, "pv": 0.0, "load": 0.0}],
            "slot_duration_h": 0.25, "control_action": "IDLE", "weather_context": {}}
     t0 = datetime(2026, 7, 16, 12, 0, 0).astimezone()
-    energy_broker._settle_prior_slot(res, batt_soc=50.0, today_actuals={}, now=t0)
+    _settle_with_fresh_grid(res, batt_soc=50.0, today_actuals={}, now=t0)
     state.set("consumption_total_cumulative", 2000.0)   # +2.0 kWh total
     state.set("tesla_charge_energy_forward", 2.2)       # +2.2 kWh EV (meter noise)
     t1 = t0 + timedelta(minutes=15)
-    energy_broker._settle_prior_slot(res, batt_soc=50.0, today_actuals={}, now=t1)
+    _settle_with_fresh_grid(res, batt_soc=50.0, today_actuals={}, now=t1)
     rec = [json.loads(l) for l in (hist_dir / f"ess-{t1.strftime('%Y-%m-%d')}.ndjson").read_text().splitlines()][-1]
     assert rec["base_load_kwh"] == 0.0
 
@@ -378,12 +449,12 @@ def test_settlement_missing_meter_does_not_create_lifetime_delta(monkeypatch, tm
                             "price": 0.2, "sell": 0.2, "pv": 0, "load": 0}],
               "slot_duration_h": 0.25, "control_action": "IDLE", "weather_context": {}}
     t0 = datetime(2026, 7, 16, 12, 0).astimezone()
-    energy_broker._settle_prior_slot(result, batt_soc=50, today_actuals={}, now=t0)
+    _settle_with_fresh_grid(result, batt_soc=50, today_actuals={}, now=t0)
 
     state.set("tesla_charge_energy_forward", 12345.0)
     state.set("consumption_total_cumulative", 10300.0)
     t1 = t0 + timedelta(minutes=15)
-    energy_broker._settle_prior_slot(result, batt_soc=50, today_actuals={}, now=t1)
+    _settle_with_fresh_grid(result, batt_soc=50, today_actuals={}, now=t1)
 
     rec = json.loads((hist_dir / f"ess-{t1:%Y-%m-%d}.ndjson").read_text().splitlines()[-1])
     assert rec["ev_charge_kwh"] is None
@@ -405,12 +476,12 @@ def test_settlement_rejects_impossible_ev_meter_jump(monkeypatch, tmp_path):
                             "price": 0.2, "sell": 0.2, "pv": 0, "load": 0}],
               "slot_duration_h": 0.25, "control_action": "IDLE", "weather_context": {}}
     t0 = datetime(2026, 7, 16, 12, 0).astimezone()
-    energy_broker._settle_prior_slot(result, batt_soc=50, today_actuals={}, now=t0)
+    _settle_with_fresh_grid(result, batt_soc=50, today_actuals={}, now=t0)
 
     state.set("tesla_charge_energy_forward", 110.0)  # 10 kWh in 15 min is impossible at 16 kW.
     state.set("consumption_total_cumulative", 13000.0)
     t1 = t0 + timedelta(minutes=15)
-    energy_broker._settle_prior_slot(result, batt_soc=50, today_actuals={}, now=t1)
+    _settle_with_fresh_grid(result, batt_soc=50, today_actuals={}, now=t1)
 
     rec = json.loads((hist_dir / f"ess-{t1:%Y-%m-%d}.ndjson").read_text().splitlines()[-1])
     assert rec["ev_charge_kwh"] is None
@@ -432,7 +503,7 @@ def test_settlement_does_not_classify_implausible_total_load_jump(monkeypatch, t
                             "price": 0.2, "sell": 0.2, "pv": 0, "load": 0}],
               "slot_duration_h": 0.25, "control_action": "IDLE", "weather_context": {}}
     t0 = datetime(2026, 7, 16, 12, 0).astimezone()
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         result, batt_soc=50,
         today_actuals={"imp_kwh": 0.0, "imp_cost": 0.0}, now=t0)
 
@@ -441,7 +512,7 @@ def test_settlement_does_not_classify_implausible_total_load_jump(monkeypatch, t
     state.set("consumption_total_cumulative", 23400.0)
     state.set("tesla_charge_energy_forward", 101.0)
     t1 = t0 + timedelta(minutes=15)
-    energy_broker._settle_prior_slot(
+    _settle_with_fresh_grid(
         result, batt_soc=50,
         today_actuals={"imp_kwh": 1.0, "imp_cost": 0.2}, now=t1)
 
