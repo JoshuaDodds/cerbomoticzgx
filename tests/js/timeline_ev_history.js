@@ -134,3 +134,27 @@ const noForecast = `({available: true, day_summary: {days: [{
 assert.strictEqual(vm.runInContext(`todayNet(${noForecast})`, context), 21.827);
 assert.strictEqual(vm.runInContext(`todayRunningNet(${noForecast})`, context), 21.827);
 assert.strictEqual(vm.runInContext(`todayForecastedNet(${noForecast})`, context), null);
+
+const nowCard = vm.runInContext(`(() => {
+  const createElement = document.createElement;
+  document.createElement = () => ({});
+  function render(action, setpoint, batt) {
+    lastLive = {connected: true, control_action: action, setpoint_w: setpoint, batt_w: batt};
+    renderDecision({available: true, current: {price: .3, control_action: action, applied_setpoint: setpoint}});
+    return document.querySelector("#decision").childNodes.filter(node => node.className === "row").at(-1).innerHTML;
+  }
+  try {
+    return {
+      retain: render("RETAIN", 2500, 0),
+      planned: render("BUY", 0, 0),
+      charging: render("BUY", 0, 2500),
+    };
+  } finally {
+    document.createElement = createElement;
+  }
+})()`, context);
+assert.doesNotMatch(nowCard.retain, /charging|schedule/i);
+assert.match(nowCard.retain, /house load covered from the grid/);
+assert.match(nowCard.retain, /2\.50 kW<\/b><small>Grid Setpoint/);
+assert.match(nowCard.planned, /grid charging planned/);
+assert.match(nowCard.charging, /charging from the grid/);

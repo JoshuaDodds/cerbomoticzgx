@@ -7,7 +7,7 @@
   const message = document.querySelector("#grid-setpoint-message");
 
   document.querySelector("#grid-setpoint-open").addEventListener("click", () => {
-    const watts = lastLive?.grid_setpoint_w;
+    const watts = lastLive?.setpoint_w;
     input.value = Number.isFinite(watts) ? watts / 1000 : "";
     message.textContent = lastLive?.feed_in_state === "limited:0"
       ? "The current feed-in limit can prevent export." : "";

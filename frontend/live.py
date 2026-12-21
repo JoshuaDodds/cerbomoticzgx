@@ -127,7 +127,6 @@ class MqttLive:
             "grid_w": f"N/{sid}/vebus/276/Ac/ActiveIn/P",
             "pv_w": f"N/{sid}/system/0/Dc/Pv/Power",
             "load_w": f"N/{sid}/vebus/276/Ac/Out/P",
-            "grid_setpoint_w": f"N/{sid}/settings/0/Settings/CGwacs/AcPowerSetPoint",
             "batt_w": f"N/{sid}/battery/277/Dc/0/Power",
             # --- Power-flow v2: richer per-component telemetry (all read-only) ----
             # Grid (AC-in) and AC-loads (AC-out) per-phase active power (W). Same
@@ -488,7 +487,6 @@ class MqttLive:
         out["pv_w"] = _num("pv_w")
         out["load_w"] = _num("load_w")
         out["batt_w"] = _num("batt_w")
-        out["grid_setpoint_w"] = _num("grid_setpoint_w")
         # Power-flow v2 richer telemetry — each stays None until its topic first
         # publishes, so the UI can degrade gracefully (hide the line) if absent.
         out["grid_l1"] = _num("grid_l1")

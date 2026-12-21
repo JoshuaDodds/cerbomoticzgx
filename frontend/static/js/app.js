@@ -639,14 +639,6 @@ function renderDecision(plan) {
   const cact = currentCA(c);
   const reason = pick(c.reason, lastLive && lastLive.reason);
   const price = c.price;  // 15-min plan price
-  const sp = Number(pick(c.applied_setpoint, lastLive && lastLive.setpoint_w) || 0);
-
-  let control;
-  if (cact === "BUY" && Math.abs(sp) < 50) control = "Charge schedule active";
-  else if (sp < -50) control = `export ${fmtPower(-sp)}`;
-  else if (sp > 50) control = `import ${fmtPower(sp)}`;
-  else control = "idle (0 W)";
-
   const feedIn = (liveOn() && lastLive.feed_in_state)
     ? (String(lastLive.feed_in_state).startsWith("limited") ? "ON (0 W)" : "off")
     : (c.limit_feed_in ? "ON (0 W)" : "off");
@@ -667,6 +659,8 @@ function renderDecision(plan) {
     batteryState = bw > 50 ? "charging (Victron-managed)"
                  : bw < -50 ? "powering loads / exporting"
                  : "idle (Victron-managed)";
+  } else if (cact === "BUY" && !(liveOn() && Number(lastLive.batt_w) > 50)) {
+    batteryState = "grid charging planned";
   } else {
     batteryState = CONTROL_BATTERY[cact] || "—";
   }
@@ -678,7 +672,6 @@ function renderDecision(plan) {
   row.innerHTML =
     item("Price", "€" + Number(price || 0).toFixed(4)) +
     item("Battery", batteryState) +
-    item("Scheduled Charging", control) +
     item("PV Cap", feedIn) +
     item("Grid Setpoint", liveSetpoint);
   box.appendChild(row);
