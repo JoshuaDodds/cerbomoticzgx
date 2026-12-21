@@ -50,21 +50,23 @@ def test_powerflow_ev_card_uses_per_phase_current_like_vehicle_tab():
     assert "evTotalAmps" not in powerflow
     assert "ev <= EV_IDLE_POWER_W" in powerflow
     assert "evPhaseAmps * evPhases" not in powerflow
-    assert 'card("Charge current", amps(L.veh_amps))' in app
+    assert "live.ev_l1_a, live.ev_l2_a, live.ev_l3_a" in app
 
 
 def test_mobile_powerflow_battery_card_budgets_height_for_all_bms_rows():
     powerflow = POWERFLOW_JS.read_text(encoding="utf-8")
     mobile_css = MOBILE_CSS.read_text(encoding="utf-8")
 
-    assert "const ch = 104, batth = 220" in powerflow
+    assert "const ch = 104, batth = 260" in powerflow
     assert "const batteryRowBudget" in powerflow
+    assert powerflow.count('txt("pf-batt-today"') == 2
+    assert " Charged / " in powerflow and "Discharged Today" in powerflow
     assert "rows.length + 2.25" in powerflow
-    assert "Math.min(rowF, batteryRowBudget)" in powerflow
+    assert "Math.min(rowF, batteryRowBudget, (R - L) / 15)" in powerflow
     assert "const detailRowBudget" in powerflow
     assert "rows.length + 0.25" in powerflow
     assert "Math.min(rowF, detailRowBudget)" in powerflow
-    assert "const battCardH = Math.min(batth * sc, 190)" in powerflow
+    assert "const battCardH = Math.min(batth * sc, 222)" in powerflow
     assert "y: battTop + battCardH / 2" in powerflow
     assert "height: clamp(560px, 80vh, 650px)" in mobile_css
 
@@ -127,7 +129,7 @@ def test_desktop_powerflow_reserves_extra_svg_header_space_in_every_browser():
     assert "const rowH = 0.45 * H;" in powerflow
     assert "desktopDetailLayout ? 0.37 : 0.31" in powerflow
     assert "desktopDetailLayout ? 0.40 : 0.34" in powerflow
-    assert "desktopDetailLayout ? 0.37 : 0.33" in powerflow
+    assert "desktopDetailLayout ? 0.46 : 0.33" in powerflow
     assert "desktopDetailLayout ? 0.36 : 0.26" in powerflow
     assert "IS_FIREFOX" not in powerflow
 
@@ -149,7 +151,8 @@ def test_hvac_dashboard_uses_capability_driven_compact_controls():
     assert "unit.cloud_connected === false" in js
     assert 'status = "Offline"' in js
     assert 'status = "Error"' in js
-    assert 'status = "Warning"' in js
+    assert 'status = health.warning ? "Warning" : "Caution"' in js
+    assert 'class="hvac-health-details"' in js
     assert "controlEnabled && unit.cloud_connected !== false" in js
     assert "data-hvac-temp-step" in js
     assert "temperatureSpec(unit)" in js

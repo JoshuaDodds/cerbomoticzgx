@@ -195,18 +195,22 @@ sharing the host's `/dev/shm` (so it can read the published plan). Expose
   made by the optimizer, Cerbo UI, or another controller therefore update live;
   the optimizer plan is only a startup fallback. The **Clear schedule** button
   calls the same broker helper used internally to disable those five slots.
-- **Vehicle** (top-level page beside Victron, also in the mobile menu): creates one durable Tesla charge-by job (50–100% target and an
+- **Vehicle** (top-level page beside Victron, also in the mobile menu): creates one durable Tesla charge-by job (1–100% target and an
   offset-aware deadline), shows feasibility/cost/savings, and presents the plan as readable
   day-by-day rows with exact windows, kWh, SoC progress, price status, cost and energy source.
   Long-horizon jobs protect gentle daily progress and can advance it with forecast solar when
   that is cheaper than the later energy displaced; shorter jobs remain deadline-first. Pause, resume and
   cancel request an immediate ESS replan. Planning and application have separate gates;
-  a single contiguous block is mirrored exactly as an application-owned Tesla schedule, while
+  below 50%, the planner uses the requested percentage while Tesla receives a 50% limit.
+  In apply mode the service requests Stop on the first control tick observing the goal.
+  Delayed telemetry or command delivery can cause overshoot. No onboard fallback is
+  installed for a local goal. After completion, ordinary PV surplus cannot restart the
+  same plug session until a new connection is observed or a new request takes over.
+  For targets of 50% and above, a single contiguous block is mirrored as a Tesla schedule, while
   multi-block plans show their distinct continuous deadline fallback explicitly. Neither path
-  alters unrelated user schedules. Maxem can reduce actual charger power independently; after
-  an accepted full-rate bootstrap produces more than 5 A of measured delivery, the app releases
-  current regulation instead of chasing Maxem with repeated commands. A newer EVCS
-  ramp above 5 A also closes a locally blocked/rejected bootstrap, and an ordinary
+  alters unrelated user schedules. With EVCS balancing enabled, local delivery during
+  grid charging ends current-command retries. Changing the station maximum during
+  delivery does not require a matching Fleet request. An ordinary
   active block already charging at service startup skips a redundant future-start
   schedule. Preview mode gates only these new
   smart slots; existing excess-solar Tesla control remains active independently. In apply mode,

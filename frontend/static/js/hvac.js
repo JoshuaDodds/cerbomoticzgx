@@ -170,6 +170,12 @@
     const controls = unit.controls || {};
     const powerful = controls.powerfulMode;
     const health = unit.health || {};
+    const activeFlags = ["error", "warning", "caution"].filter((flag) => health[flag]);
+    const healthDetails = activeFlags.length
+      ? `Daikin reports: ${activeFlags.join(", ")}. ${health.error_code
+        ? `Reported code: ${health.error_code}. This may be a stored code; it does not by itself identify the cause of this alert. `
+        : "No diagnostic code was supplied. "}Check this unit in the ONECTA app or on its controller for the current diagnostic message. If the alert persists or heating/cooling is impaired, contact your installer with the code. Latest device report: ${unit.source_updated_at ? new Date(unit.source_updated_at).toLocaleString() : "time unavailable"}.`
+      : "";
     const unitControlEnabled = controlEnabled && unit.cloud_connected !== false;
     let statusClass = "";
     let status = running ? "Running" : "Off";
@@ -182,7 +188,7 @@
       status = "Error";
       statusClass = "is-error";
     } else if (health.warning || health.caution) {
-      status = "Warning";
+      status = health.warning ? "Warning" : "Caution";
       statusClass = "is-alert";
     }
     const fan = (unit.fan || {}).mode === "fixed"
@@ -200,7 +206,10 @@
         <div class="hvac-unit-identity">
           <div class="hvac-unit-title">
             <span>${escapeHtml(unit.display_name || "HVAC unit")}</span>
-            <span class="hvac-status-pill ${statusClass}">${escapeHtml(status)}</span>
+            ${healthDetails ? `<details class="hvac-health-details">
+              <summary class="hvac-status-pill ${statusClass}" title="${escapeHtml(healthDetails)}">${escapeHtml(status)} · Details</summary>
+              <p>${escapeHtml(healthDetails)}</p>
+            </details>` : `<span class="hvac-status-pill ${statusClass}">${escapeHtml(status)}</span>`}
           </div>
           <div class="hvac-unit-meta">${escapeHtml(title(unit.operation_mode))} · ${escapeHtml(fan)} · ${fmt(energy)} kWh today</div>
           <div class="hvac-mode-row">${modeControls(unit, unitControlEnabled)}</div>

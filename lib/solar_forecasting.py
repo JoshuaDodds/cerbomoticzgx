@@ -17,6 +17,7 @@ data on a regular basis. The energy_broker module imports this module and instan
 
 This module relies on environment variables defined in the .env file
 """
+import math
 import time
 import pytz
 import requests
@@ -84,9 +85,9 @@ def get_consumption_readings():
         return None
 
     params = {
-        'type': "consumption",
+        'type': "kwh",
         'start': start_of_today,
-        'end': end_of_today,
+        'end': end_of_today - 1,
         'interval': "days"
     }
 
@@ -103,10 +104,21 @@ def get_consumption_readings():
         logging.debug(f"VRM Response: {data}")
 
         totals = data.get('totals', {})
-        gc = totals.get('Gc', 0.0)
-        bc = totals.get('Bc', 0.0)
-        pc = totals.get('Pc', 0.0)
-
+        # The aggregate kwh field counts multiple destinations. Only c flows
+        # supply loads. Publish both battery directions as one dated sample.
+        # VRM omits inactive routes (e.g. all PV before sunrise). Treat
+        # omissions as zero only when the reported aggregate reconciles.
+        routes = {key: totals.get(key, 0.0) for key in ("Gc", "Gb", "Bc", "Bg", "Pc", "Pb", "Pg")}
+        aggregate = totals.get("kwh")
+        sample = ""
+        if (all(type(v) in (int, float) and math.isfinite(v) and v >= 0
+                for v in (*routes.values(), aggregate))
+                and math.isclose(sum(routes.values()), aggregate, abs_tol=0.001)):
+            charged = routes["Gb"] + routes["Pb"]
+            discharged = routes["Bc"] + routes["Bg"]
+            sample = f"{now_tz.date()}|{charged:.6f}|{discharged:.6f}"
+        STATE.set("battery_day_flows", sample)
+        gc, bc, pc = routes["Gc"], routes["Bc"], routes["Pc"]
         total_wh = round((gc + bc + pc) * 1000, 2)  # return in Wh
         logging.debug(f"VRM Total Consumption: {total_wh}")
         return total_wh

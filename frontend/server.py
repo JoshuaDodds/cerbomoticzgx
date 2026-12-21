@@ -288,8 +288,8 @@ def _validated_ev_job_payload(body):
     if not numeric_target.is_integer():
         raise ValueError("target_soc must be a whole percentage")
     target_soc = int(numeric_target)
-    if not 50 <= target_soc <= 100:
-        raise ValueError("target_soc must be between Tesla's 50 and 100 percent limits")
+    if not 1 <= target_soc <= 100:
+        raise ValueError("target_soc must be between 1 and 100 percent")
 
     ready_by = str(body.get("ready_by") or "").strip()
     try:
