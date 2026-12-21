@@ -306,3 +306,11 @@ Copyright 2022, 2023, 2024, 2025, 2026 Joshua Dodds - All Rights Reserved.
 ## Power Flow update · 2026-12-15
 
 The Battery card shows **X kWh Charged / Y kWh Discharged Today** below the header. Charging includes grid and PV, and discharge includes loads and grid export. These are Victron VRM flow allocations from the latest daily consumption refresh. They do not measure changes in stored energy or isolate conversion losses. A dash means no reconciled sample for today. AC Loads excludes the separately metered EV. Tibber and VRM refresh at different times, so compare net grid energy and allow for timing differences.
+
+## ONECTA recovery · 2026-12-21
+
+A refresh failure with `invalid_grant` now includes recovery steps. The dashboard may still show the last successful HVAC snapshot. Check its timestamp.
+
+1. Check whether another runtime already rotated the credentials. Use the latest authorized pair and keep one active refresher. Restart the service after external credential changes because it caches secrets.
+2. If no valid pair remains, run `python scripts/onecta_poc.py authorize` with the service's secrets file and approve access in the browser.
+3. Run `python scripts/onecta_poc.py exchange` and paste the full callback URL into the hidden prompt. Keep the URL private. Restart the service and verify the HVAC snapshot advances.

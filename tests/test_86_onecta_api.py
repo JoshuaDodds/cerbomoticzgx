@@ -491,3 +491,20 @@ def test_capability_report_is_written_owner_only(tmp_path):
 
     assert json.loads(report_path.read_text()) == {"device_count": 0}
     assert stat.S_IMODE(report_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("grant, hint", [
+    ("refresh_token", True),
+    ("authorization_code", False),
+])
+def test_invalid_grant_recovery_is_specific_to_refresh(grant, hint):
+    http = FakeHttp(posts=[FakeResponse(
+        status_code=400,
+        payload={"error": "invalid_grant", "error_description": "sensitive-detail"},
+    )])
+    with pytest.raises(api.OnectaError) as raised:
+        api._request_token({"grant_type": grant}, http=http)
+    message = str(raised.value)
+    assert ("onecta_poc.py authorize" in message) is hint
+    assert "sensitive-detail" not in message
+    assert len(http.post_calls) == 1
