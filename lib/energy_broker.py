@@ -9,7 +9,7 @@ from lib.config_retrieval import retrieve_setting
 from lib.constants import cerboGxEndpoint, systemId0
 from lib.constants import logging, PythonToVictronWeekdayNumberConversion
 from lib.helpers import get_seasonally_adjusted_max_charge_slots, calculate_max_discharge_slots_needed, publish_message, round_up_to_nearest_10, remove_message, current_min_soc_reserve, clear_victron_schedules as _clear_victron_schedules_helper
-from lib.ess_tariff import AMSTERDAM, exchange_price, export_rate, feed_in_limit, uses_separate_export
+from lib.ess_tariff import AMSTERDAM, exchange_price, export_rate, feed_in_limit, price_interval_hours, uses_separate_export
 from lib.tibber_api import lowest_48h_prices, lowest_24h_prices
 from lib.notifications import pushover_notification
 from lib.tibber_api import publish_pricing_data, get_all_price_points
@@ -2353,6 +2353,8 @@ def _apply_ev_smart_charge_to_forecast(
         )
         price_by_start = {}
         sell_by_start = {}
+        export_capacity_kwh = max(0.0, _get_float_setting("ESS_MAX_GRID_EXPORT_KW", 10.0)) / 4
+        limit_negative_feed = _is_truthy(retrieve_setting("NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED"), True)
         for point in price_slots or []:
             try:
                 start = _coerce_datetime(point["start"])
@@ -2362,8 +2364,11 @@ def _apply_ev_smart_charge_to_forecast(
             for part in range(sub_count):
                 sub_start = start + _td(minutes=15 * part)
                 price_by_start[round(sub_start.timestamp())] = buy
-                sell_by_start[round(sub_start.timestamp())] = export_rate(
+                sell = export_rate(
                     sub_start, buy, exchange_price(point), export_factor, export_fee)
+                sell_by_start[round(sub_start.timestamp())] = (
+                    0.0 if limit_negative_feed and feed_in_limit(sub_start, buy, sell) else sell
+                )
 
         # Match the established live surplus rule: PV does not become available
         # to the car until enough forecast surplus has first protected the home
@@ -2402,10 +2407,12 @@ def _apply_ev_smart_charge_to_forecast(
                 raw_surplus = max(0.0, pv_part - base_part)
                 ess_reserved = min(raw_surplus, remaining_ess_pv_reservation)
                 remaining_ess_pv_reservation -= ess_reserved
+                surplus = raw_surplus - ess_reserved
                 planning_slots.append({
                     "start": start,
                     "grid_price_eur_per_kwh": buy,
-                    "pv_surplus_kwh": max(0.0, raw_surplus - ess_reserved),
+                    "pv_surplus_kwh": surplus,
+                    "pv_curtailed_kwh": max(0.0, surplus - export_capacity_kwh),
                     "pv_reserved_for_ess_kwh": ess_reserved,
                     "pv_opportunity_cost_eur_per_kwh": sell,
                     "supply_forecast_known": True,
@@ -2514,6 +2521,7 @@ def _apply_ev_smart_charge_to_forecast(
                         "pv_surplus_kwh": float(
                             row.get("pv_energy_kwh") or 0.0),
                         "pv_reserved_for_ess_kwh": 0.0,
+                        "pv_curtailed_kwh": row.get("pv_curtailed_kwh", 0.0),
                         "pv_opportunity_cost_eur_per_kwh": row.get(
                             "pv_opportunity_cost_eur_per_kwh"),
                         "supply_forecast_known": bool(
@@ -2534,6 +2542,7 @@ def _apply_ev_smart_charge_to_forecast(
                     if not existing.get("supply_forecast_known"):
                         existing["pv_surplus_kwh"] = float(
                             row.get("pv_energy_kwh") or 0.0)
+                        existing["pv_curtailed_kwh"] = row.get("pv_curtailed_kwh", 0.0)
                         existing["pv_opportunity_cost_eur_per_kwh"] = row.get(
                             "pv_opportunity_cost_eur_per_kwh")
                         existing["supply_forecast_known"] = bool(
@@ -3900,6 +3909,7 @@ def _run_ai_optimizer_once():
         else None
     )
     control_allowed = control_suppression is None
+    applied_control = False
 
     try:
         # 1. Retrieve data
@@ -3976,24 +3986,20 @@ def _run_ai_optimizer_once():
         normalised_slots = []
         for p in prices:
             try:
-                normalised_slots.append({'start': _coerce_datetime(p['start'])})
+                if math.isfinite(float(p['total'])):
+                    normalised_slots.append({'start': _coerce_datetime(p['start']),
+                                             'resolution': p.get('resolution'),
+                                             'spot': exchange_price(p)})
             except (KeyError, TypeError, ValueError):
                 continue
-        slot_duration_h = 1.0
-        if len(normalised_slots) > 1:
-            normalised_slots.sort(key=lambda x: x['start'])
-            gaps = [
-                (normalised_slots[i]['start'] - normalised_slots[i - 1]['start']).total_seconds()
-                for i in range(1, len(normalised_slots))
-            ]
-            positive_gaps = [g for g in gaps if g > 0]
-            if positive_gaps:
-                slot_duration_h = min(positive_gaps) / 3600.0
-
+        normalised_slots.sort(key=lambda p: p['start'])
+        slot_duration_h = price_interval_hours(normalised_slots)
         now_epoch = _dt.now(AMSTERDAM).timestamp()
-        if not any(start <= now_epoch < start + slot_duration_h * 3600
-                   for start in (p['start'].timestamp() for p in normalised_slots)):
-            logging.warning("AI_ESS: Current delivery price unavailable; retaining the applied plan.")
+        current_delivery = next((p for p in normalised_slots
+                                 if 0 <= now_epoch - p['start'].timestamp()
+                                 < slot_duration_h * 3600), None)
+        if current_delivery is None:
+            logging.warning("AI_ESS: Current delivery price unavailable.")
             return
 
         forecast_slots = _forecast_slots_for_optimizer(normalised_slots, slot_duration_h)
@@ -4098,6 +4104,12 @@ def _run_ai_optimizer_once():
                 "clearing retained charge schedules."
             )
             result = _winter_safe_retain_result(prices, slot_duration_h)
+        if result.get('control_action') == 'SELL':
+            start = current_delivery['start']
+            if (_dt.now(AMSTERDAM).timestamp() >= start.timestamp() + slot_duration_h * 3600
+                    or (uses_separate_export(start) and current_delivery['spot'] is None)):
+                logging.warning("AI_ESS: No current export quote authorizes this SELL.")
+                return
         # The startup selector is authoritative. Publishing this on every plan
         # makes the active engine observable without inferring it from behavior.
         result['optimizer_mode'] = OPTIMIZER_MODE
@@ -4216,6 +4228,8 @@ def _run_ai_optimizer_once():
             applied_setpoint = setpoint
             # BUY / SELL / IDLE is unaffected by live PV, so the planned label holds.
             applied_control_action = result.get('control_action') or 'IDLE'
+
+        applied_control = True
 
         # Make the published result reflect what we ACTUALLY applied this cycle.
         result['control_action'] = applied_control_action
@@ -4344,6 +4358,22 @@ def _run_ai_optimizer_once():
 
     except Exception as e:
         logging.error(f"AI_ESS: Error in run_ai_optimizer: {e}", exc_info=True)
+    finally:
+        # A retained negative setpoint continues to discharge until overwritten.
+        # Only the optimizer's discretionary SELL needs revoking on a failed pass.
+        if (control_allowed and not applied_control and STATE.get('ai_control_action') == 'SELL'
+                and not _ai_ess_override_on() and _grid_connection_state() is not False):
+            try:
+                ac_power_setpoint(watts="0.0", override_ess_net_mettering=False, silent=True)
+            except OSError as error:
+                logging.error("AI_ESS: Failed to release SELL setpoint: %s", error)
+                return
+            STATE.set('ai_control_action', 'IDLE')
+            STATE.set('ai_mode', 'idle')
+            STATE.set('ai_reason_code', 'SELL_AUTHORITY_EXPIRED')
+            STATE.set('ai_reason', 'No current plan authorizes battery export')
+            logging.warning("AI_ESS: Released prior SELL setpoint to self-consumption.")
+
 
 class Utils:
     @staticmethod

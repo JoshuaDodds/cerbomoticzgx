@@ -605,6 +605,8 @@ def _normalise_slots(slots: Sequence[Mapping], provisional_price: float,
             "end_dt": _elapsed_add(start, seconds=SLOT_SECONDS),
             "grid_price": grid_price,
             "pv_surplus_kwh": pv_surplus,
+            "pv_curtailed_kwh": min(pv_surplus, _number(
+                raw.get("pv_curtailed_kwh", 0.0), f"slots[{index}].pv_curtailed_kwh", minimum=0.0)),
             "pv_opportunity_cost": opportunity,
             "provisional_price": provisional_price,
             "safe_capacity_kwh": max(0.0, safe_capacity),
@@ -622,14 +624,14 @@ def _normalise_slots(slots: Sequence[Mapping], provisional_price: float,
 
 def _slot_cost(slot: dict, energy_kwh: float) -> dict:
     pv_kwh = min(slot["pv_surplus_kwh"], energy_kwh)
+    curtailed_pv = min(pv_kwh, slot.get("pv_curtailed_kwh", 0.0))
+    displaced_export = pv_kwh - curtailed_pv
     grid_kwh = max(0.0, energy_kwh - pv_kwh)
     opportunity = slot["pv_opportunity_cost"]
-    if opportunity is None:
-        opportunity = slot["grid_price"]
     tentative = (
         not slot.get("supply_forecast_known", True)
         or
-        (pv_kwh > _EPSILON and opportunity is None)
+        (displaced_export > _EPSILON and opportunity is None)
         or (grid_kwh > _EPSILON and slot["grid_price"] is None)
     )
     provisional_pv_price = (
@@ -639,7 +641,7 @@ def _slot_cost(slot: dict, energy_kwh: float) -> dict:
         if slot["grid_price"] is not None
         else slot["provisional_price"]
     )
-    provisional_cost = pv_kwh * provisional_pv_price + grid_kwh * provisional_grid_price
+    provisional_cost = displaced_export * provisional_pv_price + grid_kwh * provisional_grid_price
     known_cost = None if tentative else provisional_cost
     if not slot.get("supply_forecast_known", True):
         supply = "pending"
@@ -651,6 +653,7 @@ def _slot_cost(slot: dict, energy_kwh: float) -> dict:
         supply = "grid"
     return {
         "pv_kwh": pv_kwh,
+        "curtailed_pv_kwh": curtailed_pv,
         "grid_kwh": grid_kwh,
         "tentative": tentative,
         "estimated_cost": known_cost,
@@ -869,7 +872,8 @@ def _allocate_daily_paced(candidates: list[dict], required_kwh: float,
                 pv_price = slot["pv_opportunity_cost"]
                 if pv_price is None:
                     pv_price = slot["provisional_price"]
-                replacement_segments.append([pv_price, costing["pv_kwh"]])
+                replacement_segments.append([0.0, costing["curtailed_pv_kwh"]])
+                replacement_segments.append([pv_price, costing["pv_kwh"] - costing["curtailed_pv_kwh"]])
             if costing["grid_kwh"] > _EPSILON:
                 grid_price = slot["grid_price"]
                 if grid_price is None:
@@ -889,13 +893,12 @@ def _allocate_daily_paced(candidates: list[dict], required_kwh: float,
                 min(slot["pv_surplus_kwh"], slot["planning_capacity_kwh"])
                 - used_pv.get(round(slot["start_dt"].timestamp()), 0.0),
             )
-            if remaining_pv <= _EPSILON or slot["pv_opportunity_cost"] is None:
-                continue
-            conservative_unit_cost = (
-                slot["pv_opportunity_cost"]
-                + block_start_penalty_eur / remaining_pv
-            )
-            bonus_candidates.append((conservative_unit_cost, slot, remaining_pv))
+            used = used_pv.get(round(slot["start_dt"].timestamp()), 0.0)
+            free = min(remaining_pv, max(0.0, slot["pv_curtailed_kwh"] - used))
+            for quantity, price in ((free, 0.0), (remaining_pv - free, slot["pv_opportunity_cost"])):
+                if quantity > _EPSILON and price is not None:
+                    unit_cost = price + block_start_penalty_eur / quantity
+                    bonus_candidates.append((unit_cost, slot, quantity))
         bonus_candidates.sort(
             key=lambda item: (item[0], item[1]["start_dt"].timestamp()))
         bonus_limit = max(0.0, remaining - delivered)
@@ -983,6 +986,7 @@ def _serialise_slots(selected):
             "safe_power_cap_kw": round(safe_power, 6),
             "committed": bool(slot.get("committed")),
             "pv_energy_kwh": round(costing["pv_kwh"], 6),
+            "pv_curtailed_kwh": round(costing["curtailed_pv_kwh"], 6),
             "grid_energy_kwh": round(costing["grid_kwh"], 6),
             "grid_price_eur_per_kwh": slot["grid_price"],
             "pv_opportunity_cost_eur_per_kwh": slot["pv_opportunity_cost"],
@@ -1340,6 +1344,7 @@ def plan_charge(
             slot["safe_capacity_kwh"] *= remaining_fraction
             slot["planning_capacity_kwh"] *= remaining_fraction
             slot["pv_surplus_kwh"] *= remaining_fraction
+            slot["pv_curtailed_kwh"] *= remaining_fraction
 
     stored_required = max(0.0, (model.target_soc - current) / 100.0 * capacity)
     ac_required = stored_required / efficiency

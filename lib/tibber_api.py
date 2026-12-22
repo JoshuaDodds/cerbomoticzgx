@@ -419,6 +419,9 @@ def _cached_price_points(resolution: str) -> list:
     if not points:
         return []
 
+    for point in points:
+        point.setdefault("resolution", resolution)
+
     try:
         starts = [_parse_price_start(p["start"]) for p in points]
         starts.sort()
@@ -481,9 +484,10 @@ def _fetch_price_points_graphql_once(resolution: str) -> list:
         points = []
         for bucket in ("today", "tomorrow"):
             for p in (price_info.get(bucket) or []):
-                point = {"start": p["startsAt"], "total": p["total"], "level": p.get("level")}
+                point = {"start": p["startsAt"], "total": p["total"], "level": p.get("level"),
+                         "resolution": resolution}
                 if p.get("energy") is not None:
-                    point.update(energy=p["energy"], resolution=resolution)
+                    point["energy"] = p["energy"]
                 points.append(point)
         return points
 

@@ -6,11 +6,24 @@ engine itself so accidental edits cannot hide behind routing behavior.
 """
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from lib.ai_powered_ess import OptimizationEngine
 
 
-BASE_TIME = datetime(2099, 7, 1, tzinfo=timezone.utc)
+BASE_TIME = datetime(2026, 7, 1, tzinfo=timezone.utc)
 PRICES = [0.12, 0.10, 0.11, 0.24, 0.30, 0.28, 0.20, 0.18]
+
+
+@pytest.fixture(autouse=True)
+def summer_delivery_clock(monkeypatch):
+    # This golden plan is for hourly prices on the original Summer tariff.
+    class SummerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return BASE_TIME.astimezone(tz) if tz else BASE_TIME.replace(tzinfo=None)
+
+    monkeypatch.setattr("lib.ai_powered_ess.datetime", SummerClock)
 
 
 def _summer_engine():
@@ -43,10 +56,10 @@ def _summer_engine():
 def _prices():
     return [
         {
-            "start": BASE_TIME + timedelta(hours=index),
+            "start": (BASE_TIME + timedelta(hours=index)).isoformat(),
             "total": price,
             "energy": price,
-            "resolution": "QUARTER_HOURLY",
+            "resolution": "HOURLY",
             "level": "NORMAL",
         }
         for index, price in enumerate(PRICES)

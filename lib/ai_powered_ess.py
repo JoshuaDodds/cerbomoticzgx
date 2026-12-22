@@ -38,7 +38,7 @@ from pathlib import Path
 
 from dateutil import parser as date_parser
 
-from lib.ess_tariff import exchange_price, export_rate, feed_in_limit, uses_separate_export
+from lib.ess_tariff import exchange_price, export_limit_kwh, export_rate, feed_in_limit, price_interval_hours
 from lib.config_retrieval import retrieve_setting
 from lib.forecast_projection import PV_SURPLUS_FULL_SOC
 
@@ -346,6 +346,8 @@ def _opportunity_model_from_history(history_dir=None, days=DAILY_POLICY_HISTORY_
 
 class OptimizationEngine:
     def __init__(self):
+        protection = retrieve_setting('NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED')
+        self.feed_in_enabled = str(protection).strip().lower() not in ('false', '0', 'off', 'no')
         self.battery_capacity = _safe_float('BATTERY_CAPACITY_KWH', 45.0)
         self.charge_efficiency = _safe_float('AC_DC_CHARGE_EFFICIENCY', 0.96)
         self.discharge_efficiency = _safe_float('AC_DC_DISCHARGE_EFFICIENCY', 0.96)
@@ -431,22 +433,6 @@ class OptimizationEngine:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
-    def _detect_slot_duration_h(self, future_prices) -> float:
-        """Infer slot duration (hours) from the spacing of price timestamps.
-
-        Tibber publishes hourly prices, but the engine must also work with
-        15-minute data. We take the smallest positive gap between consecutive
-        starts as the canonical slot length, defaulting to 1.0h.
-        """
-        deltas = []
-        for i in range(1, len(future_prices)):
-            gap = (future_prices[i]['start'] - future_prices[i - 1]['start']).total_seconds()
-            if gap > 0:
-                deltas.append(gap)
-        if not deltas:
-            return 1.0
-        return min(deltas) / 3600.0
-
     @staticmethod
     def _lookup_forecast(forecast, index, slot_start, default):
         """Look up a per-slot forecast value.
@@ -523,6 +509,7 @@ class OptimizationEngine:
                     'total': float(p['total']),
                     'level': p.get('level'),
                     'spot': exchange_price(p),
+                    'resolution': p.get('resolution'),
                 })
             except (KeyError, TypeError, ValueError) as e:
                 logging.warning("AI_ESS: Skipping malformed price point %s (%s).", p, e)
@@ -542,7 +529,7 @@ class OptimizationEngine:
         tzinfo = normalised[0]['start'].tzinfo
         now = datetime.now(tzinfo)
 
-        native_slot_h = self._detect_slot_duration_h(normalised) if len(normalised) > 1 else 1.0
+        native_slot_h = price_interval_hours(normalised)
 
         # Planning resolution: sub-divide each native price slot when a finer
         # target resolution is configured (e.g. 15-min planning over hourly
@@ -680,12 +667,12 @@ class OptimizationEngine:
         continuation = _continuation_assumptions(
             self, buy_prices, net_loads, slot_duration_h)
 
-        feed_in_enabled = str(retrieve_setting('NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED')).lower() not in ('false', '0', 'off', 'no')
         for t in range(steps):
             buy = buy_prices[t]
             sell = sell_prices[t]
-            curtail_export = (uses_separate_export(future_prices[t]['start']) and sell < 0
-                              and feed_in_enabled)
+            allowed_export = export_limit_kwh(
+                future_prices[t]['start'], buy, sell,
+                self.feed_in_enabled, self.max_power_export * slot_duration_h)
             net_load = net_loads[t]
 
             for state, base_cost in dp[t].items():
@@ -755,9 +742,8 @@ class OptimizationEngine:
 
                     if raw_grid_energy > self.max_power_import * slot_duration_h + EPS:
                         continue
-                    export_limit_kwh = 0.0 if curtail_export else self.max_power_export * slot_duration_h
                     pv_curtailed_kwh = max(
-                        0.0, -raw_grid_energy - export_limit_kwh)
+                        0.0, -raw_grid_energy - allowed_export)
                     grid_energy = raw_grid_energy + pv_curtailed_kwh
 
                     # Never empty the battery merely to create additional
@@ -1055,7 +1041,7 @@ class OptimizationEngine:
                 'pv': round(future_prices[t - 1].get('pv', 0.0), 4),     # production (kWh)
                 'load': round(future_prices[t - 1].get('load', 0.0), 4), # consumption (kWh)
                 'price': buy,
-                'sell': round(sell_prices[t - 1], 4),
+                'sell': sell_prices[t - 1],
                 'export_price_available': export_rates[t - 1] is not None,
                 'strategy': policy['policy_name'],
                 'protected_soc': round(protected_floor_by_step[t - 1], 4),
@@ -1488,13 +1474,47 @@ class OptimizationEngine:
                 step['soc_start'] = round(soc, 4)
                 step['soc_end'] = round(new_end, 4)
                 raw_grid_energy = net_load + ac_for_batt
-                export_limit_kwh = self.max_power_export * slot_h
-                curtailed = max(0.0, -raw_grid_energy - export_limit_kwh)
+                allowed_export = export_limit_kwh(
+                    step['time'], step['price'], step['sell'],
+                    self.feed_in_enabled, self.max_power_export * slot_h)
+                curtailed = max(0.0, -raw_grid_energy - allowed_export)
                 step['grid_energy'] = round(raw_grid_energy + curtailed, 4)
                 step['pv_curtailed_kwh'] = round(curtailed, 4)
                 step['action'] = self._classify_action(soc, new_end, step['grid_energy'])
                 soc = new_end
             i = j + 1
+
+    def _carry_surplus_charge(self, schedule, slot_h):
+        """Carry fractional PV charge between slots on the executable trajectory.
+
+        The search rounds SoC to bound its state count. Victron can absorb less
+        than a search step, so carry those Wh forward before scoring the plan.
+        Later grid-charge targets only buy the energy still needed to reach them.
+        """
+        soc = schedule[0]['soc_start']
+        capacity = self.battery_capacity
+        for step in schedule:
+            planned_dc = (step['soc_end'] - step['soc_start']) * capacity / 100
+            net = step['load'] - step['pv']
+            if planned_dc >= -EPS:
+                to_target = max(0.0, step['soc_end'] - soc) * capacity / 100
+                pv_dc = max(0.0, -net) * self.charge_efficiency
+                dc = min(max(pv_dc, to_target), self.max_charge_power * slot_h,
+                         (100 - soc) * capacity / 100)
+            else:
+                dc = planned_dc
+            raw_grid = net + (dc / self.charge_efficiency if dc >= 0
+                              else dc * self.discharge_efficiency)
+            allowed_export = export_limit_kwh(
+                step['time'], step['price'], step['sell'],
+                self.feed_in_enabled, self.max_power_export * slot_h)
+            spill = max(0.0, -raw_grid - allowed_export)
+            end = soc + dc * 100 / capacity
+            grid = raw_grid + spill
+            step.update(soc_start=round(soc, 6), soc_end=round(end, 6),
+                        grid_energy=round(grid, 4), pv_curtailed_kwh=round(spill, 4),
+                        action=self._classify_action(soc, end, grid))
+            soc = end
 
     def _guardrail_snapshot(self):
         return {
@@ -1581,6 +1601,9 @@ class OptimizationEngine:
                     grid_charge_cap_by_step=grid_charge_cap_by_step)
             except Exception as e:  # pragma: no cover - defensive
                 logging.warning("AI_ESS: charge-rate re-time skipped: %s", e)
+
+        if all('pv' in step and 'load' in step for step in schedule):
+            self._carry_surplus_charge(schedule, slot_h)
 
         # Attach a per-slot reason + canonical control action on the final trajectory
         # so every surface (console, web UI, plan JSON, history) shows the same label.

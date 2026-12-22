@@ -2730,3 +2730,52 @@ def test_settlement_records_negative_export_reward_within_day(monkeypatch, tmp_p
     assert row["actual_export_kwh"] == 0.5
     assert row["actual_reward"] == pytest.approx(-0.01)
     assert row["actual_net_eur"] == pytest.approx(-0.01)
+
+
+@pytest.mark.parametrize("case", ["empty", "gap", "invalid", "override", "offline"])
+def test_failed_price_refresh_expires_only_optimizer_sell(monkeypatch, case):
+    from datetime import datetime, timedelta, timezone
+
+    state = {"ai_control_action": "SELL", "ac_power_setpoint": "-6000",
+             "ac_in_connected": 0 if case == "offline" else 1,
+             "ai_ess_override_enabled": str(case == "override")}
+    _, controls, *_ = _stub_observational_optimizer_run(monkeypatch, state)
+    past = datetime.now(timezone.utc) - timedelta(minutes=20)
+    prices = [{"start": past.isoformat(), "total": 0.3, "resolution": "QUARTER_HOURLY"}]
+    if case == "invalid":
+        prices = [{"start": datetime.now(timezone.utc).isoformat(), "total": None}]
+    monkeypatch.setattr(energy_broker, "get_all_price_points",
+                        lambda: prices if case in ("gap", "invalid") else [])
+    for _ in range(2):
+        energy_broker.run_ai_optimizer()
+    if case in ("override", "offline"):
+        controls["setpoint"].assert_not_called()
+    else:
+        controls["setpoint"].assert_called_once_with(
+            watts="0.0", override_ess_net_mettering=False, silent=True)
+        assert energy_broker.STATE.get("ai_control_action") == "IDLE"
+    for name in ("feed", "minimum", "clear", "publish"):
+        controls[name].assert_not_called()
+
+
+def test_running_sell_is_released_when_next_refresh_loses_prices(monkeypatch):
+    optimizer, controls, *_ = _stub_observational_optimizer_run(monkeypatch, {"ac_in_connected": 1})
+    prices = [dict(p, resolution="QUARTER_HOURLY", energy=0.3)
+              for p in energy_broker.get_all_price_points()]
+    monkeypatch.setattr(energy_broker, "get_all_price_points", lambda: prices)
+    optimizer.return_value.update(control_action="SELL", grid_assist=False,
+                                  mode="sell", setpoint=-6000.0)
+    optimizer.return_value["schedule"][0].update(control_action="SELL", action="sell")
+    monkeypatch.setattr(energy_broker, "_apply_sell_hysteresis", lambda result: result)
+    energy_broker.run_ai_optimizer()
+    assert energy_broker.STATE.get("ai_control_action") == "SELL"
+    assert controls["setpoint"].call_args.kwargs["watts"] == "-6000.0"
+    for control in controls.values():
+        control.reset_mock()
+    prices.clear()
+    energy_broker.run_ai_optimizer()
+    controls["setpoint"].assert_called_once_with(
+        watts="0.0", override_ess_net_mettering=False, silent=True)
+    controls["feed"].assert_not_called()
+    controls["clear"].assert_not_called()
+    assert energy_broker.STATE.get("ai_control_action") == "IDLE"

@@ -148,7 +148,7 @@ def test_quarter_hour_fetch_retries_and_caches(monkeypatch, tmp_path):
     result = module.get_all_price_points()
 
     assert calls["count"] == 2
-    assert result == points
+    assert result == [dict(p, resolution="QUARTER_HOURLY") for p in points]
     assert cache_path.with_name("prices_QUARTER_HOURLY.json").exists()
 
 
@@ -167,7 +167,7 @@ def test_quarter_hour_failure_uses_cached_prices_before_hourly(monkeypatch, tmp_
     result = module.get_all_price_points()
 
     assert calls == ["QUARTER_HOURLY"]
-    assert result == cached
+    assert result == [dict(p, resolution="QUARTER_HOURLY") for p in cached]
 
 
 def test_stale_quarter_hour_cache_falls_back_to_hourly(monkeypatch, tmp_path):
