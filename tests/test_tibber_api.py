@@ -92,7 +92,7 @@ def _load_tibber_api(monkeypatch, tmp_path):
 
 
 def _points(start=None, count=4, step_min=15, price=0.20):
-    base = start or (datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=15))
+    base = start or (datetime.now(timezone.utc).replace(second=0, microsecond=0))
     return [
         {
             "start": (base + timedelta(minutes=step_min * i)).isoformat(),
@@ -194,7 +194,8 @@ def test_stale_quarter_hour_cache_falls_back_to_hourly(monkeypatch, tmp_path):
 
 def test_after_publish_today_only_quarter_hour_tries_hourly_tomorrow(monkeypatch, tmp_path):
     module, _cache_path = _load_tibber_api(monkeypatch, tmp_path)
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    monkeypatch.setattr(module, "_local_now", lambda: today_start + timedelta(hours=14))
     tomorrow_start = today_start + timedelta(days=1)
     today_only = _points(start=today_start, count=96, step_min=15, price=0.20)
     tomorrow = _points(start=tomorrow_start, count=24, step_min=60, price=0.30)
@@ -449,3 +450,40 @@ def test_close_compatibility_uses_client_api_and_is_idempotent(monkeypatch, tmp_
     asyncio.run(home.close_websocket_connection())
     assert closed == [True]
     assert home._websocket_client is None
+
+
+def test_december_refresh_preserves_january_quarters_in_memory_and_on_disk(monkeypatch, tmp_path):
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    cet = timezone(timedelta(hours=1))
+    start = datetime(2026, 12, 31, tzinfo=cet)
+    monkeypatch.setattr(module, "_local_now", lambda: start + timedelta(hours=14))
+    resolution = "QUARTER_HOURLY"
+    both_days = [dict(p, resolution=resolution, energy=-0.02)
+                 for p in _points(start, count=192)]
+    today = [dict(p, total=0.25, energy=0.0) for p in both_days[:96]]
+    # The same delivery instant can arrive with a different offset.
+    today[0]["start"] = start.astimezone(timezone.utc).isoformat()
+    replies = iter([both_days, today, today])
+
+    def fetch(requested):
+        assert requested == resolution
+        return next(replies)
+
+    monkeypatch.setattr(module, "_fetch_price_points_graphql_once", fetch)
+
+    assert module.get_all_price_points() == both_days
+    expected = today + both_days[96:]
+    assert module.get_all_price_points() == expected
+    module._PRICE_CACHE.clear()
+    assert module.get_all_price_points() == expected
+    module._PRICE_CACHE.clear()
+    assert module._cached_price_points(resolution) == expected
+
+    # After midnight, keep January 1 while adding January 2. Drop December 31.
+    monkeypatch.setattr(module, "_local_now", lambda: start + timedelta(days=1, hours=14))
+    jan2 = _points(start + timedelta(days=2), count=96)
+    monkeypatch.setattr(module, "_fetch_price_points_graphql_once", lambda _: jan2)
+    result = module.get_all_price_points()
+    assert len(result) == 192
+    assert result[:96] == both_days[96:]
+    assert result[-1]["start"] == jan2[-1]["start"]

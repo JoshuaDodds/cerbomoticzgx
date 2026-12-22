@@ -5,6 +5,7 @@ from lib.ess_tariff import uses_separate_export
 
 import requests
 import json
+import math
 import os
 import threading
 import importlib
@@ -55,6 +56,7 @@ client = VictronClient().get_client()
 
 _last_live_sample = (None, None)
 _PRICE_CACHE = {}
+_PRICE_CACHE_LOCK = threading.Lock()
 DEFAULT_PRICE_CACHE_PATH = "/dev/shm/cerbo_tibber_price_cache.json"
 
 
@@ -323,13 +325,15 @@ def _parse_price_start(value):
 def _normalise_price_points(points: list) -> list:
     normalised = []
     for p in points or []:
-        start = p.get("start")
         try:
-            start_iso = _parse_price_start(start).isoformat()
+            start_iso = _parse_price_start(p["start"]).isoformat()
+            total = float(p["total"])
+            if not math.isfinite(total):
+                continue
             normalised.append({
                 **{k: p[k] for k in ("energy", "resolution") if k in p},
                 "start": start_iso,
-                "total": float(p["total"]),
+                "total": total,
                 "level": p.get("level"),
             })
         except (KeyError, TypeError, ValueError):
@@ -363,34 +367,50 @@ def _next_day_prices_expected(now=None) -> bool:
     return (now.hour, now.minute) >= (13, 5)
 
 
-def _cache_price_points(resolution: str, points: list) -> None:
-    """Persist the last good price horizon in memory and /dev/shm.
+def _price_horizon(cached, fresh, resolution, now):
+    """Combine valid quotes by delivery instant within Tibber's two local days."""
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+    by_instant = {}
+    for point in _normalise_price_points(cached) + _normalise_price_points(fresh):
+        start = _parse_price_start(point["start"])
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=now.tzinfo)
+        if today <= start.astimezone(now.tzinfo).date() <= tomorrow:
+            by_instant[start.timestamp()] = dict(point, resolution=resolution)
+    slot_seconds = 900 if resolution == "QUARTER_HOURLY" else 3600
+    if not by_instant or max(by_instant) + slot_seconds <= now.timestamp():
+        return []
+    return [by_instant[key] for key in sorted(by_instant)]
 
-    This gives the optimizer a safe fallback when Tibber has a transient API
-    timeout. Best-effort only: cache write failures must never block planning.
+
+def _cache_price_points(resolution: str, points: list) -> list:
+    """Return and persist the union of published slots for today and tomorrow.
+
+    New quotes replace whole rows at the same delivery instant. Missing slots
+    retain the last published quote from the same resolution, including across
+    restarts. Calendar-day bounds also cover short and long clock-change days.
     """
-    normalised = _normalise_price_points(points)
-    if not normalised:
-        return
-
-    payload = {
-        "resolution": resolution,
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "points": normalised,
-    }
-    _PRICE_CACHE[resolution] = payload
-
-    try:
-        path = _price_cache_path(resolution)
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        tmp = f"{path}.tmp"
-        with open(tmp, "w") as fh:
-            json.dump(payload, fh)
-        os.replace(tmp, path)
-    except OSError as e:
-        logging.debug("Tibber: could not write %s price cache: %s", resolution, e)
+    with _PRICE_CACHE_LOCK:
+        now = _local_now()
+        cached = _load_price_cache(resolution) or {}
+        merged = _price_horizon(cached.get("points"), points, resolution, now)
+        if not merged:
+            return []
+        payload = {"resolution": resolution, "fetched_at": now.astimezone(timezone.utc).isoformat(), "points": merged}
+        _PRICE_CACHE[resolution] = payload
+        try:
+            path = _price_cache_path(resolution)
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp = f"{path}.tmp"
+            with open(tmp, "w") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, path)
+        except OSError as e:
+            logging.debug("Tibber: could not write %s price cache: %s", resolution, e)
+        return merged
 
 
 def _load_price_cache(resolution: str) -> dict | None:
@@ -401,8 +421,7 @@ def _load_price_cache(resolution: str) -> dict | None:
     try:
         with open(_price_cache_path(resolution)) as fh:
             cached = json.load(fh)
-        if cached.get("resolution") == resolution:
-            _PRICE_CACHE[resolution] = cached
+        if isinstance(cached, dict) and cached.get("resolution") == resolution:
             return cached
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
@@ -415,33 +434,7 @@ def _cached_price_points(resolution: str) -> list:
     if not cached:
         return []
 
-    points = _normalise_price_points(cached.get("points") or [])
-    if not points:
-        return []
-
-    for point in points:
-        point.setdefault("resolution", resolution)
-
-    try:
-        starts = [_parse_price_start(p["start"]) for p in points]
-        starts.sort()
-        now = datetime.now(starts[0].tzinfo)
-        if len(starts) > 1:
-            gaps = [(starts[i] - starts[i - 1]).total_seconds() for i in range(1, len(starts))]
-            positive_gaps = [g for g in gaps if g > 0]
-            slot_h = min(positive_gaps) / 3600.0 if positive_gaps else 0.25
-        else:
-            slot_h = 0.25 if resolution == "QUARTER_HOURLY" else 1.0
-
-        # Need at least one slot whose window has not fully elapsed. Old cache
-        # from yesterday must not drive today's optimizer.
-        current_slot_cutoff = now - timedelta(hours=slot_h)
-        if starts[-1] <= current_slot_cutoff:
-            return []
-        return points
-    except (TypeError, ValueError) as e:
-        logging.debug("Tibber: ignoring malformed %s price cache: %s", resolution, e)
-        return []
+    return _price_horizon(cached.get("points"), [], resolution, _local_now())
 
 
 def _fetch_price_points_graphql_once(resolution: str) -> list:
@@ -502,8 +495,9 @@ def _fetch_price_points_graphql(resolution: str, attempts: int = 3, retry_delay_
     for attempt in range(1, attempts + 1):
         points = _fetch_price_points_graphql_once(resolution)
         if points:
-            _cache_price_points(resolution, points)
-            return points
+            merged = _cache_price_points(resolution, points)
+            if merged:
+                return merged
         if attempt < attempts:
             logging.info(
                 "Tibber: priceInfo(%s) unavailable; retrying (%s/%s).",
