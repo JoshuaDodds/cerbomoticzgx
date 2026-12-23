@@ -286,7 +286,8 @@ def main():
             if systemId0 and mosquittoEndpoint:
                 evcs_balance.controller = evcs_balance.Balancer(
                     systemId0, is_truthy(retrieve_setting("EVCS_LOAD_BALANCING_ENABLED")),
-                    EvCharger._smart_installation_ceiling())
+                    EvCharger._smart_installation_ceiling(),
+                    ramp_reserve=retrieve_setting("EVCS_RAMP_RESERVE_AMPS") or "1")
                 evcs_balance.controller.start(mosquittoEndpoint)
 
         # start sync tasks

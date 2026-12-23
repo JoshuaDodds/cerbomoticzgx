@@ -1559,8 +1559,9 @@ function renderEvcsBalance(live) {
     update("evcs-reason", previous ? "Last capacity · awaiting live data" : "Waiting for live capacity");
     return;
   }
-  update("evcs-available", `${b.allowed} A`);
-  update("evcs-source", evcsReason(b, phase));
+  const reserveLimited = Number.isFinite(b.ramp_target) && b.ramp_target < b.allowed;
+  update("evcs-available", `${reserveLimited ? b.ramp_target : b.allowed} A`);
+  update("evcs-source", reserveLimited ? "Household ramp reserve" : evcsReason(b, phase));
   update("evcs-setting", `${b.setpoint} A`);
   update("evcs-max", Number.isFinite(b.evcs_max) ? `Max ${b.evcs_max} A` : `Limit ${b.maximum} A`);
   update("evcs-house-label", `House on L${b.limiting}`);
