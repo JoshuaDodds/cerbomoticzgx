@@ -192,7 +192,7 @@ class TestAIPoweredESS(unittest.TestCase):
         )
 
         step = result['schedule'][0]
-        self.assertEqual(step['soc_end'], 50.0)
+        self.assertEqual(step['soc_end'], 55.0)
         self.assertEqual(step['grid_energy'], 0.0)
         self.assertEqual(result['objective_cost_eur'], 0.0)
 
@@ -406,8 +406,8 @@ class TestAIPoweredESS(unittest.TestCase):
         # window as a reason to retain profitable energy through the evening.
         base_time = datetime(2099, 6, 28, 20, 0, tzinfo=tz.UTC)
         prices = [
-            {'start': base_time + timedelta(hours=i), 'total': 0.40, 'level': 'NORMAL'}
-            for i in range(4)
+            {'start': base_time + timedelta(minutes=15 * i), 'total': 0.40, 'energy': 0.40, 'resolution': 'QUARTER_HOURLY', 'level': 'NORMAL'}
+            for i in range(16)
         ]
 
         e = self._arb_engine(terminal_value_factor=1.0)
@@ -425,8 +425,8 @@ class TestAIPoweredESS(unittest.TestCase):
     def test_same_day_horizon_retains_bounded_household_energy(self):
         base_time = datetime(2099, 6, 28, 20, 0, tzinfo=tz.UTC)
         prices = [
-            {'start': base_time + timedelta(hours=i), 'total': 0.40}
-            for i in range(4)
+            {'start': base_time + timedelta(minutes=15 * i), 'total': 0.40, 'energy': 0.40, 'resolution': 'QUARTER_HOURLY'}
+            for i in range(16)
         ]
         engine = self._arb_engine(terminal_value_factor=1.0)
         engine.expected_peak_price = 0.50
@@ -439,7 +439,7 @@ class TestAIPoweredESS(unittest.TestCase):
                     '2' if key == 'ESS_ADAPTIVE_UNKNOWN_HORIZON_HOURS' else None)):
             result = engine.optimize(
                 90.0, prices,
-                load_forecast=[1.0] * len(prices),
+                load_forecast=[0.25] * len(prices),
                 pv_forecast=[0.0] * len(prices))
 
         self.assertIsNotNone(result)

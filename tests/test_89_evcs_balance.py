@@ -18,10 +18,10 @@ def readings(**changes):
     return values
 
 
-def setup_meter(monkeypatch, *, cap=24, **changes):
+def setup_meter(monkeypatch, *, cap=24, reserve=0, **changes):
     client = Mock()
     client.publish.return_value.rc = 0
-    bal = lb.Balancer("site", True, cap, client)
+    bal = lb.Balancer("site", True, cap, client, ramp_reserve=reserve)
     clock = SimpleNamespace(now=100)
     monkeypatch.setattr(lb, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now))
     bal._connect(client, None, None, 0)
@@ -400,7 +400,7 @@ def test_larger_load_during_reduction_and_timeout(monkeypatch, caplog):
     assert writes() == [("SetCurrent", 14), ("SetCurrent", 11)]
     send(4)
     assert writes()[-1] == ("StartStop", 0)
-    assert "Reduction unconfirmed, L2 AC-out 29.00 A" in caplog.messages[-1]
+    assert "Phase current still above limit after reduction, L2 AC-out 29.00 A" in caplog.messages[-1]
 
 
 @pytest.mark.parametrize("spare,step", [(12, 3), (6, 2), (1, 1)])
@@ -525,7 +525,8 @@ def test_feeder_power_does_not_replace_missing_phase_currents(monkeypatch, caplo
     assert "grid1" in caplog.messages[-1]
 
 
-def test_charger_limit_reduction_still_requires_readback_below_site_target(monkeypatch):
+def test_charger_limit_reduction_still_requires_readback_below_site_target(monkeypatch, caplog):
+    caplog.set_level("INFO")
     bal, send, writes, clock = setup_meter(monkeypatch, SetCurrent=16, ev2=15, out2=21)
     bal.startup = False
     send()
@@ -533,6 +534,9 @@ def test_charger_limit_reduction_still_requires_readback_below_site_target(monke
     assert writes() == [("SetCurrent", 15)]
     send(lb.ACK_TIMEOUT)
     assert writes()[-1] == ("StartStop", 0)
+    assert "Missing SetCurrent acknowledgement" in caplog.messages[-1]
+    assert "requested pilot=15" in caplog.messages[-1]
+    assert "confirmed=16@" in caplog.messages[-1]
 
 
 @pytest.mark.parametrize("cap,limit", [(25, 25), (22.8, 22), (18, 18)])
@@ -599,3 +603,88 @@ def test_released_idle_station_reports_capacity_without_writes(monkeypatch):
     assert not writes()
     assert not bal.permit()
     assert writes() == [("SetCurrent", 12)]
+
+
+def test_delayed_startstop_refresh_does_not_interrupt_or_ramp_charge(monkeypatch):
+    bal, send, writes, clock = setup_meter(monkeypatch, SetCurrent=12, ev2=12, out2=18)
+    send()
+    confirmed = bal.samples["StartStop"]
+    clock.now += lb.REFRESH_TIMEOUT + 1
+    send()
+    bal.samples["StartStop"] = confirmed
+    assert not bal.permit()
+    assert not writes()
+    phase_event(bal, clock, StartStop=1)
+    assert bal.permit()
+    assert not writes()
+
+
+def test_startstop_grace_keeps_reductions_and_has_a_deadline(monkeypatch):
+    bal, send, writes, clock = setup_meter(monkeypatch, cap=25, SetCurrent=12, ev2=12, out2=18)
+    send()
+    confirmed = bal.samples["StartStop"]
+    clock.now += lb.REFRESH_TIMEOUT + 1
+    send()
+    bal.samples["StartStop"] = confirmed
+    phase_event(bal, clock, out2=27)
+    assert writes() == [("SetCurrent", 10)]
+    phase_event(bal, clock, SetCurrent=10, ev2=10, out2=25)
+    clock.now = confirmed[1] + lb.REFRESH_TIMEOUT + lb.STARTSTOP_GRACE
+    phase_event(bal, clock, out2=24, grid2=20)
+    assert writes()[-1] == ("StartStop", 0)
+
+
+def test_quarter_hour_block_with_delayed_abb_and_scheduled_end(monkeypatch):
+    bal, send, writes, clock = setup_meter(
+        monkeypatch, cap=25, reserve=1, MaxCurrent=22, StartStop=0, SetCurrent=15)
+    bal.startup = False
+    send()
+    send(10)
+    assert not bal.permit()
+    send(1, StartStop=1)
+    for amps in (12.87, 15.01, 17.82):
+        clock.now += 1
+        phase_event(bal, clock, out3=amps, grid3=amps)
+        assert not bal.permit()
+    assert writes() == [("StartStop", 1)]
+    # Before the next ABB sample only the feeder sees the vehicle's rising draw.
+    send(1, ev3=15, out3=18, grid3=18)
+    assert bal.permit()
+    for second in range(16, 900):
+        pilot = bal.samples["SetCurrent"][0]
+        if writes()[-1][0] == "SetCurrent":
+            pilot = writes()[-1][1]
+        house = 5 if 300 <= second < 600 else 3
+        state = send(1, SetCurrent=pilot, ev3=pilot, grid3=pilot+house, out3=pilot+house)
+        if second % 30 == 0:
+            bal.permit()
+        assert state["ramp_target"] <= 25 - house - 1
+    assert [w for w in writes() if w[0] == "StartStop"] == [("StartStop", 1)]
+    # The EV controller stops the vehicle at block end and revokes ramp authority.
+    bal.cancel_enable()
+    before = len(writes())
+    send(1, StartStop=0, ev3=0, grid3=3, out3=3)
+    send(30)
+    assert writes()[before:] == []
+
+
+def test_protective_resume_verifies_lower_pilot_before_enabling(monkeypatch, caplog):
+    bal, send, writes, clock = setup_meter(
+        monkeypatch, cap=25, reserve=1, SetCurrent=19, MaxCurrent=22, ev2=18, out2=25.23)
+    bal.startup = False
+    caplog.set_level("INFO")
+    send()
+    assert writes() == [("SetCurrent", 17)]
+    send(6, SetCurrent=17, out2=25.42)
+    assert writes()[-1] == ("StartStop", 0)
+    assert "Phase current still above limit" in caplog.messages[-1]
+    assert "requested pilot=17" in caplog.messages[-1]
+    assert "ABB=" in caplog.messages[-1]
+    send(1, StartStop=0, ev2=0, out2=6)
+    send(11)
+    assert not bal.permit()
+    assert writes()[-1] == ("SetCurrent", 12)
+    assert not bal.permit()
+    send(1, SetCurrent=12)
+    assert not bal.permit()
+    assert writes()[-1] == ("StartStop", 1)

@@ -13,6 +13,7 @@ FALLBACK = 12
 # GX sends changes plus a full refresh on the existing 30 s service keepalive.
 # Allow quiet values to span a refresh, but detect loss of the phase stream fast.
 REFRESH_TIMEOUT = 45
+STARTSTOP_GRACE = 30  # One extra GX refresh for a previously confirmed enable.
 PHASE_TIMEOUT = 6
 ACK_TIMEOUT = 6
 ENABLE_DWELL = 10
@@ -82,9 +83,15 @@ def capacity(values, cap=MAX_CONFIGURED_AMPS, reducing=None):
 
 
 class Balancer:
-    def __init__(self, portal, enabled, cap, client=None):
+    def __init__(self, portal, enabled, cap, client=None, *, ramp_reserve=1):
         self.enabled = enabled
         self.cap = min(MAX_CONFIGURED_AMPS, math.floor(cap))
+        try:
+            self.ramp_reserve = min(self.cap, max(0, int(ramp_reserve)))
+        except (ValueError, TypeError, OverflowError):
+            logging.warning("EVCS: invalid ramp reserve; using 1 A per phase.")
+            self.ramp_reserve = 1
+        self.resume_after_pause = False
         self.client = client or mqtt.Client()
         self.portal = portal
         self.topics = {f"N/{portal}/{path}": key for key, path in (PATHS | OPTIONAL_PATHS).items()}
@@ -94,6 +101,7 @@ class Balancer:
         self.closed = False
         self.connected = False
         self.pending = {}
+        self.last_pilot_request = None
         self.startup = True
         self.hydrated = False
         self.report = self.rise = self.over = self.boot = None
@@ -134,6 +142,7 @@ class Balancer:
             self.enabled_at = None
             self.samples.clear()
             self.pending.clear()
+            self.last_pilot_request = None
             self.rise = self.over = self.ready_since = None
         self.wake.set()
 
@@ -156,6 +165,7 @@ class Balancer:
                     if key == "SetCurrent":
                         self.rise = self.samples[key][1]
                     if key == "StartStop" and value == 1:
+                        self.resume_after_pause = False
                         self.enabled_at = self.samples[key][1]
                     del self.pending[key]
                 if key == "StartStop" and value == 0:
@@ -166,6 +176,8 @@ class Balancer:
         if key == "StartStop" and value == 0:
             self.ramp_until = 0
             self.reducing.clear()
+            if reason:
+                self.resume_after_pause = True
         # QoS 0 avoids replaying an old enable/increase after reconnect.
         previous = self.pending.get(key)
         if previous and previous[0] == value:
@@ -181,9 +193,23 @@ class Balancer:
         elif previous is None or value != previous[0]:
             detail = f" ({reason})" if reason else ""
             if key == "SetCurrent":
+                self.last_pilot_request = (value, now)
                 logging.info("EvCharger [EVCS]: requested current change from %g to %g A per phase%s.",
                              self.samples[key][0], value, detail)
             elif key == "StartStop":
+                if value == 0 and reason:
+                    def reading(key):
+                        sample = self.samples.get(key)
+                        return f"{sample[0]:g}@{now - sample[1]:.1f}s" if sample else "missing"
+                    pilot = self.last_pilot_request
+                    requested = f"{pilot[0]:g}@{now - pilot[1]:.1f}s" if pilot else "none"
+                    abb = "/".join(reading(f"ev{i}") for i in range(1, 4))
+                    feeders = " ".join(
+                        f"{kind}=" + "/".join(reading(f"{kind}{i}") for i in range(1, 4))
+                        for kind in ("grid", "out"))
+                    detail += (f" ceiling={self.cap:g} A; requested pilot="
+                               f"{requested}; confirmed={reading('SetCurrent')}; "
+                               f"ABB={abb}; {feeders} (A@age)")
                 logging.info("EvCharger [EVCS]: requested charging %s%s.",
                              "enable" if value else "pause", detail)
             elif key == "Mode":
@@ -250,6 +276,17 @@ class Balancer:
             return dict(state, reason="Controller offline")
         values = self._observations(now)
         state["setpoint"] = values.get("SetCurrent")
+        # A quiet StartStop bit can miss a keepalive while current measurements
+        # continue. Its last confirmed ON may support reductions only.
+        last_enable = self.samples.get("StartStop")
+        delayed_enable = (
+            "StartStop" not in values and self.hydrated
+            and last_enable is not None and last_enable[0] == 1
+            and now - last_enable[1] < REFRESH_TIMEOUT + STARTSTOP_GRACE
+            and "StartStop" not in self.pending
+        )
+        if delayed_enable:
+            values["StartStop"] = 1
         try:
             if now >= self._phase_deadline():
                 quiet = [name for name, stream in zip(("Grid", "AC-out"), PHASE_STREAMS)
@@ -281,7 +318,15 @@ class Balancer:
         self.ceiling = state["maximum"]
         target = state["allowed"]
         current = values["SetCurrent"]
+        ramp_target = min(target, max(0, math.floor(
+            min(row["available"] for row in state["phases"]) - self.ramp_reserve)))
+        if ramp_target < state["minimum"]:
+            ramp_target = 0
+        state["ramp_target"] = ramp_target
         if not active:
+            target = ramp_target
+            if self.resume_after_pause:
+                target = min(target, max(FALLBACK, state["minimum"]))
             self.ramp_until = 0
         if not self.enabled:
             return dict(state, reason="Balancing disabled")
@@ -315,7 +360,8 @@ class Balancer:
                 and not self.pending and not overloaded and current <= self.ceiling):
             self.rise = self.over = None
             return dict(state, reason="Available if charging starts")
-        if (active and delivering and not self.startup and not overloaded
+        settling_with_capacity = settling and target >= state["minimum"]
+        if (active and (delivering or settling_with_capacity) and not self.startup and not overloaded
                 and current <= self.ceiling and current > target
                 and (settling or current - target <= 2)):
             target = current
@@ -325,12 +371,20 @@ class Balancer:
         else:
             self.over = None
         pending = self.pending.get("SetCurrent")
-        failed = (pending and now - pending[2] >= ACK_TIMEOUT and current > target)
+        failed = (pending and pending[0] < current and current > target
+                  and now - pending[2] >= ACK_TIMEOUT)
         if not target or failed or (self.over is not None and now - self.over >= ACK_TIMEOUT):
             self.rise = self.ready_since = None
             if failed and not active:
                 self.pending.pop("SetCurrent", None)
-            reason = "Below minimum current" if not target else "Reduction unconfirmed"
+            if not target:
+                reason = "Below minimum current"
+            elif failed:
+                reason = "Missing SetCurrent acknowledgement"
+            elif overloaded:
+                reason = "Phase current still above limit after reduction"
+            else:
+                reason = "Vehicle current still above ceiling"
             if active or "StartStop" in self.pending:
                 self._write("StartStop", 0, now, self._reason(state, reason))
             return dict(state, reason=reason)
@@ -368,6 +422,9 @@ class Balancer:
             self._write("SetCurrent", request, now, self._reason(state, cause))
             self.rise = now
             return dict(state, reason="Verifying current limit")
+        if delayed_enable:
+            self.rise = self.ready_since = None
+            return dict(state, reason="Waiting for EVCS enable readback")
         if pending:
             if now - pending[2] >= ACK_TIMEOUT:
                 self.pending.pop("SetCurrent")
@@ -387,8 +444,14 @@ class Balancer:
         # headroom before actually commanding the next whole amp.
         if authorize:
             self.ramp_until = now + RAMP_AUTH_SECONDS
-        spare = math.floor(min(target, state.get("abb_allowed", target)) - current)
-        if (spare > 0 and now - self.rise >= RAMP_DWELL and now < self.ramp_until
+        delivery_confirmed = self.enabled_at is None or (
+            any(self.samples[f"ev{i}"][1] >= self.enabled_at and row["ev"] > 0.5
+                for i, row in enumerate(state["phases"], 1))
+            and all(any(self.samples[k][1] >= self.enabled_at for k in stream if k in self.samples)
+                    for stream in PHASE_STREAMS)
+        )
+        spare = math.floor(min(ramp_target, state.get("abb_allowed", target)) - current)
+        if (spare > 0 and delivery_confirmed and now - self.rise >= RAMP_DWELL and now < self.ramp_until
                 and self.over is None and draw > 0.5):
             step = min(3, max(1, spare // 3))
             self._write("SetCurrent", math.floor(current) + step, now)

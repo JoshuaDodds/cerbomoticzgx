@@ -816,6 +816,8 @@
     _sig = sig;
     const mobile = W < MOBILE_MAX;
     const N = layout(W, H, fr.hasEV, fr.hasGas);
+    const houseRight = N.house.x + N.house.w / 2;
+    box.parentElement?.style.setProperty("--powerflow-house-inset", `${100 * (1 - houseRight / W)}%`);
     // EV link is drawn when present (mobile shows AC-Loads→EV); Gas stays a card only.
     const edges = FLOW_EDGES.filter((e) => e.key !== "ev" || fr.hasEV);
     edges.forEach((e) => { _edgeDur[e.key] = durFor(fr.flows[e.key].mag); _edgeDir[e.key] = fr.flows[e.key].fwd ? "0;1" : "1;0"; });

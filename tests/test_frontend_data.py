@@ -64,12 +64,13 @@ def test_ess_configuration_disclosure_keeps_safety_and_tariff_controls_visible()
     for key in (
         "WINTER_MODE", "MIN_SOC_RESERVE_WINTER", "MIN_SOC_RESERVE_SUMMER",
         "VICTRON_HARDWARE_MIN_SOC", "ESS_MAX_GRID_CHARGE_SOC",
-        "ESS_EXPORT_PRICE_FACTOR", "ESS_EXPORT_FEE",
+        "NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED",
     ):
         assert not entries[key].get("advanced"), key
     for key in (
         "OPTIMIZER_SOC_STEP_PCT", "ESS_TERMINAL_VALUE_FACTOR",
         "ESS_ADAPTIVE_POLICY_MIN_DWELL_MIN", "ESS_PV_INTRADAY_CORRECTION",
+        "ESS_EXPORT_PRICE_FACTOR", "ESS_EXPORT_FEE", "ESS_MIN_SELL_PRICE",
     ):
         assert entries[key]["advanced"] is True
         assert key in data._schema_index()  # disclosure never removes edit authority
@@ -272,6 +273,67 @@ def test_settled_reason_explains_a_genuine_action_deviation():
     assert data._settled_reason_code("RETAIN", "HOLD_PRESERVE", "IDLE") == (
         "HOLD_PRESERVE → MEASURED_IDLE"
     )
+
+
+@pytest.mark.parametrize(
+    "cycle, extras, expected_status",
+    [
+        ({}, {}, "Charge not observed"),
+        ({"control_action": "RETAIN"}, {}, "Plan changed"),
+        ({"controller_authority": "manual_override"}, {}, "Manual override"),
+        ({}, {"execution_warning": "Battery current limit blocked discharge"}, "Delivery shortfall"),
+        ({}, {"incomplete": True}, "Measurement gap"),
+        ({}, {"actual_import_kwh": None}, None),
+    ],
+)
+def test_settled_timeline_compares_plan_instruction_and_meter(
+    monkeypatch, tmp_path, cycle, extras, expected_status
+):
+    monkeypatch.setattr(data, "_env", lambda: {"HISTORY_DIR": str(tmp_path)})
+    start = datetime.fromisoformat("2026-12-20T03:45:00+01:00")
+    records = [
+        {"kind": "cycle", "ts": start.isoformat(), "control_action": "BUY", **cycle},
+        {
+            "kind": "settlement",
+            "slot_start": start.isoformat(),
+            "slot_end": (start + timedelta(minutes=15)).isoformat(),
+            "predicted_control_action": "BUY",
+            "predicted_reason": "Charge at a lower price",
+            "predicted_grid_kwh": 2.0,
+            "predicted_net_eur": -.20,
+            "actual_import_kwh": 0.02,
+            "actual_export_kwh": 0,
+            "actual_cost": .002,
+            "actual_reward": 0,
+            "soc_start": 40,
+            "soc_end": 40,
+            "price_buy": .10,
+            "price_sell": 0,
+            **extras,
+        },
+    ]
+    path = tmp_path / f"ess-{start.date().isoformat()}.ndjson"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    slot, = data._settled_slots_for_day(start.date())
+
+    assert slot["planned_control_action"] == "BUY"
+    assert slot["planned_reason"] == records[1]["predicted_reason"]
+    assert slot["planned_grid_kwh"] == 2.0
+    assert slot["planned_net_eur"] == -.20
+    assert slot["sell"] == 0
+    assert slot["execution_status"] == expected_status
+    assert slot["final_controller_action"] == (
+        None if expected_status == "Manual override" else cycle.get("control_action", "BUY")
+    )
+    if expected_status == "Measurement gap":
+        assert slot["actual_import_kwh"] is None
+        assert slot["actual_cost"] is None
+    else:
+        assert slot["actual_import_kwh"] == extras.get("actual_import_kwh", 0.02)
+        assert slot["actual_cost"] == .002
+    if expected_status == "Plan changed":
+        assert "CONTROLLER_RETAIN" in slot["reason_code"]
 
 
 def test_settled_retain_keeps_instruction_despite_reserve_floor_charge_evidence(
@@ -922,6 +984,31 @@ def test_day_summary_idle_surplus_exports_when_battery_full():
     assert today["forecast"]["export_kwh"] == 1.0
     assert today["forecast"]["export_rev"] == 0.25
     assert today["net"] == -0.25      # −cost == €0.25 real projected profit
+
+
+@pytest.mark.parametrize("price, available, reward", [(0, True, 0), (-.02, True, -.02), (0, False, None)])
+def test_forward_export_economics_preserves_zero_negative_and_missing_rates(price, available, reward):
+    start = datetime.fromisoformat("2027-01-01T12:00:00+01:00")
+    schedule = [{
+        "time": start.isoformat(),
+        "control_action": "IDLE",
+        "grid_energy": -1.0,
+        "price": 0.10,
+        "sell": price,
+        "export_price_available": available,
+        "soc_end": 100,
+    }]
+    actual = {"imp_cost": 0.50, "exp_rev": 0.01}
+    day, = data.day_summary(schedule, actual, as_of=start)["days"]
+    hour, = data.group_by_hour(schedule)
+
+    assert day["forecast"]["export_kwh"] == 1
+    assert day["forecast"]["export_rev"] == reward
+    assert day["actual"]["export_rev"] == .01
+    assert day["net"] == (None if reward is None else round(.49 - reward, 3))
+    assert hour["net_cost"] == (None if reward is None else -reward)
+    assert day["export_price_missing"] is not available
+    assert hour["export_price_missing"] is not available
 
 
 def test_day_summary_only_counts_unelapsed_part_of_current_buy_and_sell_slot():

@@ -57,6 +57,23 @@
     <main>
       <section id="tab-live" class="tab-panel">
         <div class="card">
+          <div class="grid-setpoint-toolbar powerflow-controls">
+            <button type="button" class="btn" id="grid-setpoint-open">Grid setpoint</button>
+          </div>
+          <dialog id="grid-setpoint-dialog" class="grid-setpoint-dialog">
+            <form id="grid-setpoint-form">
+              <h3>Manual grid setpoint</h3>
+              <p>Positive values request grid import. Negative values request export. Victron and battery limits still apply.</p>
+              <label for="grid-setpoint-kw">Grid setpoint (kW)</label>
+              <input id="grid-setpoint-kw" name="kw" type="number" step="0.001" required>
+              <p>Applying suspends automatic charge slots and turns on Override. Turn Override off to resume the plan.</p>
+              <p id="grid-setpoint-message" role="status"></p>
+              <div class="grid-setpoint-toolbar">
+                <button type="button" class="btn" id="grid-setpoint-close">Close</button>
+                <button type="submit" class="btn" id="grid-setpoint-apply">Apply</button>
+              </div>
+            </form>
+          </dialog>
           <div id="powerflow" class="powerflow"><span class="muted">waiting for live feed…</span></div>
         </div>
       </section>
@@ -64,7 +81,16 @@
       <section id="tab-trends" class="tab-panel">
         <div id="energy-metrics" class="metrics-grid"></div>
         <div class="card">
-          <h3 style="margin:2px 0 10px">SoC &amp; price across the horizon</h3>
+          <h3 style="margin:2px 0 10px">Weekly savings vs solar-first</h3>
+          <p id="weekly-baseline-summary" role="status" class="muted">Loading comparison…</p>
+          <div id="weekly-baseline-details" hidden>
+            <p id="weekly-baseline-costs"></p>
+            <p id="weekly-baseline-cycling"></p>
+            <p id="weekly-baseline-method" class="muted"></p>
+          </div>
+        </div>
+        <div class="card">
+          <h3 style="margin:2px 0 10px">Battery SoC &amp; Energy Prices</h3>
           <div id="horizon-chart" class="chart"><span class="muted">no plan yet…</span></div>
         </div>
         <div class="card">
@@ -384,5 +410,6 @@
   <script src="{{ url_for('static', filename='js/charts.js') }}"></script>
   <script src="{{ url_for('static', filename='js/hvac.js') }}"></script>
   <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/grid_setpoint.js') }}"></script>
 </body>
 </html>

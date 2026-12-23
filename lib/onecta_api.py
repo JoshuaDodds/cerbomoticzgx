@@ -248,7 +248,7 @@ def _response_json(response: Any, context: str) -> dict[str, Any]:
     return payload
 
 
-def _oauth_error(response: Any, context: str) -> OnectaError:
+def _oauth_error(response: Any, context: str, *, refreshing: bool = False) -> OnectaError:
     code = "request_failed"
     try:
         payload = response.json()
@@ -259,7 +259,14 @@ def _oauth_error(response: Any, context: str) -> OnectaError:
     except (TypeError, ValueError):
         pass
     status = int(getattr(response, "status_code", 0) or 0)
-    return OnectaError(f"{context} failed (HTTP {status}, {code})")
+    message = f"{context} failed (HTTP {status}, {code})"
+    if refreshing and code == "invalid_grant":
+        message += (
+            ". Refresh token rejected. Check for newer credentials on another runtime. "
+            "If none exist, run python scripts/onecta_poc.py authorize then exchange "
+            "and restart the service."
+        )
+    return OnectaError(message)
 
 
 def _request_token(
@@ -276,7 +283,10 @@ def _request_token(
     except requests.RequestException as error:
         raise OnectaError("ONECTA authentication service is unavailable") from error
     if int(getattr(response, "status_code", 0) or 0) != 200:
-        raise _oauth_error(response, "ONECTA token request")
+        raise _oauth_error(
+            response, "ONECTA token request",
+            refreshing=form.get("grant_type") == "refresh_token",
+        )
     token = _response_json(response, "ONECTA token request")
     if not token.get("access_token"):
         raise OnectaError("ONECTA token response contains no access token")

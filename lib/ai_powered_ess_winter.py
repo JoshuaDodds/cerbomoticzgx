@@ -23,6 +23,7 @@ from pathlib import Path
 
 from dateutil import parser as date_parser
 
+from lib.ess_tariff import exchange_price, export_limit_kwh, export_rate, feed_in_limit, price_interval_hours
 from lib.config_retrieval import retrieve_setting
 
 
@@ -188,6 +189,8 @@ class OptimizationEngine:
     """Small dynamic-programming planner dedicated to Winter Mode."""
 
     def __init__(self):
+        protection = retrieve_setting('NEGATIVE_PRICE_FEED_IN_LIMIT_ENABLED')
+        self.feed_in_enabled = str(protection).strip().lower() not in ('false', '0', 'off', 'no')
         self.battery_capacity = max(0.1, _safe_float('BATTERY_CAPACITY_KWH', 45.0))
         self.charge_efficiency = _clamp(
             _safe_float('AC_DC_CHARGE_EFFICIENCY', 0.96), 0.01, 1.0)
@@ -279,6 +282,10 @@ class OptimizationEngine:
     def _sell_price(self, buy_price):
         return buy_price * self.export_price_factor - self.export_fee
 
+    def _slot_sell(self, slot):
+        return export_rate(slot['start'], slot['buy'], slot['spot'],
+                           self.export_price_factor, self.export_fee)
+
     def _snap_soc(self, value):
         value = _clamp(float(value), 0.0, 100.0)
         return min(self.soc_states, key=lambda state: abs(state - value))
@@ -293,15 +300,6 @@ class OptimizationEngine:
             return forecast[index]
         return default
 
-    @staticmethod
-    def _detect_slot_duration_h(prices):
-        gaps = []
-        for index in range(1, len(prices)):
-            gap = (prices[index]['start'] - prices[index - 1]['start']).total_seconds()
-            if gap > 0:
-                gaps.append(gap / 3600.0)
-        return min(gaps) if gaps else 1.0
-
     def _normalise(self, price_data, load_forecast, pv_forecast):
         prices = []
         for index, point in enumerate(price_data or []):
@@ -312,6 +310,8 @@ class OptimizationEngine:
                 prices.append((index, {
                     'start': _coerce_datetime(point['start']),
                     'total': price,
+                    'spot': exchange_price(point),
+                    'resolution': point.get('resolution'),
                 }))
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 logging.warning("WINTER_ESS: Skipping malformed price point %r (%s).", point, exc)
@@ -320,7 +320,7 @@ class OptimizationEngine:
             return [], 1.0
 
         native = [point for _, point in prices]
-        native_h = self._detect_slot_duration_h(native)
+        native_h = price_interval_hours(native)
         target_h = self.slot_minutes / 60.0
         subdivisions = max(1, int(round(native_h / target_h)))
         slot_h = native_h / subdivisions
@@ -347,6 +347,7 @@ class OptimizationEngine:
                 expanded.append({
                     'start': point['start'] + timedelta(hours=slot_h * sub_index),
                     'buy': point['total'],
+                    'spot': point['spot'],
                     'load': load / subdivisions,
                     'pv': pv / subdivisions,
                 })
@@ -511,7 +512,7 @@ class OptimizationEngine:
 
     def _exceptional_economics(self, slots):
         low_buy = min(slot['buy'] for slot in slots)
-        high_sell = max(self._sell_price(slot['buy']) for slot in slots)
+        high_sell = max((self._slot_sell(slot) or 0.0) for slot in slots)
         # Convert all DC-denominated costs to the AC-export price dimension.
         # One exported AC kWh consumes 1/discharge_efficiency DC kWh.
         recovery = (
@@ -539,7 +540,7 @@ class OptimizationEngine:
         best_forward_sell = [0.0] * steps
         best_seen = float('-inf')
         for index in range(steps - 1, -1, -1):
-            best_seen = max(best_seen, self._sell_price(slots[index]['buy']))
+            best_seen = max(best_seen, (self._slot_sell(slots[index]) or 0.0))
             best_forward_sell[index] = best_seen
         dp = [{} for _ in range(steps + 1)]
         spill_dp = [{} for _ in range(steps + 1)]
@@ -551,7 +552,11 @@ class OptimizationEngine:
         for index, slot in enumerate(slots):
             net_load = slot['load'] - slot['pv']
             buy = slot['buy']
-            sell = self._sell_price(buy)
+            rate = self._slot_sell(slot)
+            sell = rate if rate is not None else 0.0
+            allowed_export = export_limit_kwh(
+                slot['start'], buy, sell,
+                self.feed_in_enabled, self.max_power_export * slot_h)
             for soc, base in dp[index].items():
                 if base == float('inf'):
                     continue
@@ -594,9 +599,8 @@ class OptimizationEngine:
                     raw_grid_energy = net_load + ac_for_battery
                     if raw_grid_energy > self.max_power_import * slot_h + EPS:
                         continue
-                    export_limit_kwh = self.max_power_export * slot_h
                     pv_curtailed_kwh = max(
-                        0.0, -raw_grid_energy - export_limit_kwh)
+                        0.0, -raw_grid_energy - allowed_export)
                     grid_energy = raw_grid_energy + pv_curtailed_kwh
 
                     # Never discharge stored energy merely to increase PV spill.
@@ -622,7 +626,7 @@ class OptimizationEngine:
                     if active_export:
                         if not allow_exceptional_export or not economics['qualifies']:
                             continue
-                        if sell < economics['required_sell'] - EPS:
+                        if rate is None or sell < economics['required_sell'] - EPS:
                             continue
                         if next_soc < export_envelope[index] - EPS:
                             continue
@@ -725,7 +729,8 @@ class OptimizationEngine:
                 'pv': round(slot['pv'], 4),
                 'load': round(slot['load'], 4),
                 'price': slot['buy'],
-                'sell': round(self._sell_price(slot['buy']), 4),
+                'sell': self._slot_sell(slot) or 0.0,
+                'export_price_available': self._slot_sell(slot) is not None,
             })
             current_soc = previous_soc
         return {
@@ -879,7 +884,10 @@ class OptimizationEngine:
                           else dc * self.discharge_efficiency)
             if grid > self.max_power_import * slot_h + EPS:
                 return None
-            spill = max(0.0, -grid - self.max_power_export * slot_h)
+            allowed_export = export_limit_kwh(
+                step['time'], step['price'], step['sell'],
+                self.feed_in_enabled, self.max_power_export * slot_h)
+            spill = max(0.0, -grid - allowed_export)
             grid += spill
             end = soc + dc / self.battery_capacity * 100
             step.update(soc_start=soc, soc_end=end, grid_energy=round(grid, 4),
@@ -940,7 +948,11 @@ class OptimizationEngine:
             'grid_assist': first['action'] == 'hold',
             'pv_surplus': pv_surplus,
             'current_price': first['price'],
-            'limit_feed_in': first['price'] < 0,
+            'current_sell_price': first['sell'] if first.get('export_price_available', True) else None,
+            'limit_feed_in': feed_in_limit(
+                first['time'], first['price'],
+                first['sell'] if first.get('export_price_available', True) else None,
+            ),
             'slot_duration_h': slot_h,
             'pv_curtailed_kwh': round(sum(
                 step.get('pv_curtailed_kwh', 0.0) for step in schedule), 4),
