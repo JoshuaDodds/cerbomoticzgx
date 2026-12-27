@@ -10,6 +10,26 @@ The name is a nod to both Victron Energy and the Domoticz project.
 > This software controls real power equipment. It was built for one specific installation, so
 > review the configuration and limits for your own site before enabling any control module.
 
+## Who is this project for?
+
+Do you have one or more of the following in your home?
+
+- [x] Solar panels (the more the better)
+- [x] Victron Energy equipment (Cerbo GX compatible inverters/chargers, MPPT charge controllers, etc.)
+- [x] A home energy storage system with CAN bus or serial control that works well with your Victron system
+- [x] A Tesla vehicle (optional)
+- [x] A Victron EV Charging Station (optional)
+- [x] A Tibber energy contract with a Pulse device (optional)
+- [x] An ABB B21/B23/B24 kilowatt-hour meter (optional)
+- [x] Daikin air conditioning or heat pump units connected to ONECTA (optional)
+- [x] Home Connect enabled smart appliances (optional, currently requires running
+  [hcpy](https://github.com/hcpy2-0/hcpy) as an additional service)
+- [x] A Domoticz based home automation system (optional)
+
+If so, you might find this project interesting. Read on to see what it offers. Many of its
+features can be viewed and controlled through the built-in Flask dashboard in
+[`frontend/`](frontend/README.md).
+
 ## Features
 
 - **Battery optimization:** plans charging and discharging from 15-minute prices, solar and
@@ -33,16 +53,11 @@ Modules can be enabled or disabled individually.
 - A Victron system with a Cerbo GX (or other Venus OS device) and MQTT enabled
 - A home battery supported by Victron
 
-Depending on the modules you use:
+Some optional modules need extra setup:
 
-- Tibber account, with a Pulse for live measurements
-- Victron VRM account, for solar forecasts
-- Tesla vehicle with Fleet API access
-- Victron EV Charging Station, for load balancing
-- ABB B21/B23/B24 energy meter, using the included [Venus OS module](external/README.md)
-- Home Connect appliances, through [hcpy](https://github.com/hcpy2-0/hcpy)
-- Daikin ONECTA account
-- Domoticz server
+- **Solar forecasts:** a Victron VRM account
+- **Tesla charging:** Tesla Fleet API access
+- **ABB meter:** the included [Venus OS module](external/README.md)
 
 ## Installation
 
