@@ -36,8 +36,10 @@ a certain order of how pytest iterates the files in the directory.
 ---
 
 ## Documentation
-- Keep `README.md` and all .env and config files synchronized with code. Add release notes for behavior-changing edits.
-- Document new configuration options inline when adding them and summarize them in `README.md`.
+- `README.md` is a concise introduction for people: overview, features, requirements, installation, configuration, usage. Change it only when one of those changes. Never add release notes, fixes, incidents, dates or behavior details to it.
+- Record behavior changes, fixes and incidents in `docs/CHANGELOG.md`. Longer write-ups go in `docs/` and are not linked from `README.md`.
+- Keep `docs/` and all .env and config files synchronized with code.
+- Document new configuration options inline in `.env.example`. Explain them further in `docs/CONFIGURATION.md` only when needed.
 - The dashboard can write only allow-listed `.env` settings, request replans, request the existing MQTT-supervised restart, and clear Victron scheduled-charge slots. Keep docs precise about which surfaces are observational and which are guarded controls.
 
 ---
