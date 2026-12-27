@@ -399,6 +399,8 @@ def test_larger_load_during_reduction_and_timeout(monkeypatch, caplog):
     send(1, SetCurrent=11)
     assert writes() == [("SetCurrent", 14), ("SetCurrent", 11)]
     send(4)
+    assert writes()[-1][0] == "SetCurrent"
+    send(1)  # Six seconds after the overload became severe.
     assert writes()[-1] == ("StartStop", 0)
     assert "Phase current still above limit after reduction, L2 AC-out 29.00 A" in caplog.messages[-1]
 
@@ -532,7 +534,9 @@ def test_charger_limit_reduction_still_requires_readback_below_site_target(monke
     send()
     send(1, MaxCurrent=15)
     assert writes() == [("SetCurrent", 15)]
-    send(lb.ACK_TIMEOUT)
+    send(lb.RESPONSE_TIMEOUT - 1)
+    assert writes()[-1] == ("SetCurrent", 15)
+    send(1)
     assert writes()[-1] == ("StartStop", 0)
     assert "Missing SetCurrent acknowledgement" in caplog.messages[-1]
     assert "requested pilot=15" in caplog.messages[-1]
@@ -630,7 +634,10 @@ def test_startstop_grace_keeps_reductions_and_has_a_deadline(monkeypatch):
     assert writes() == [("SetCurrent", 10)]
     phase_event(bal, clock, SetCurrent=10, ev2=10, out2=25)
     clock.now = confirmed[1] + lb.REFRESH_TIMEOUT + lb.STARTSTOP_GRACE
+    # Metered draw still proves the station is on after the flag's own grace ends.
     phase_event(bal, clock, out2=24, grid2=20)
+    assert writes()[-1] == ("SetCurrent", 10)
+    phase_event(bal, clock, ev2=0)
     assert writes()[-1] == ("StartStop", 0)
 
 
@@ -676,6 +683,8 @@ def test_protective_resume_verifies_lower_pilot_before_enabling(monkeypatch, cap
     send()
     assert writes() == [("SetCurrent", 17)]
     send(6, SetCurrent=17, out2=25.42)
+    assert writes()[-1] == ("SetCurrent", 17)
+    send(lb.RESPONSE_TIMEOUT - 6)
     assert writes()[-1] == ("StartStop", 0)
     assert "Phase current still above limit" in caplog.messages[-1]
     assert "requested pilot=17" in caplog.messages[-1]
@@ -688,3 +697,72 @@ def test_protective_resume_verifies_lower_pilot_before_enabling(monkeypatch, cap
     send(1, SetCurrent=12)
     assert not bal.permit()
     assert writes()[-1] == ("StartStop", 1)
+
+
+@pytest.mark.parametrize("echo,response", [(6, 2), (7, 3), (13, 5)])
+@pytest.mark.parametrize("peak,pilot,ev", [
+    (25.14, 21, 19.8), (25.61, 22, 20.7), (25.52, 20, 18.7), (25.80, 20, 18.8)])
+def test_marginal_overload_survives_slow_gx_echo(monkeypatch, echo, response, peak, pilot, ev):
+    """Replay the 27 December pauses, all below 26 A while the cut was still in transit."""
+    bal, send, writes, clock = setup_meter(
+        monkeypatch, cap=25, reserve=1, SetCurrent=pilot, MaxCurrent=22, ev2=ev, out2=peak)
+    bal.startup = False
+    send()
+    cut = writes()[-1][1]
+    assert cut < pilot
+    for _ in range(echo - 1):
+        send(1)
+    send(1, SetCurrent=cut)
+    for _ in range(response - 1):
+        send(1)
+    lower = ev - (pilot - cut)
+    send(1, ev2=lower, out2=peak - (pilot - cut))
+    send(5)
+    assert not [write for write in writes() if write[0] == "StartStop"]
+
+
+@pytest.mark.parametrize("feeder", ["grid2", "out2"])
+def test_severe_overload_still_pauses_after_six_seconds(monkeypatch, feeder):
+    bal, send, writes, clock = setup_meter(
+        monkeypatch, cap=25, SetCurrent=20, MaxCurrent=22, ev2=19, **{feeder: 27.6})
+    bal.startup = False
+    send()
+    send(lb.ACK_TIMEOUT - 1)
+    assert writes()[-1][0] == "SetCurrent"
+    send(1)
+    assert writes()[-1] == ("StartStop", 0)
+
+
+@pytest.mark.parametrize("flag", ["silent", "null"])
+def test_missing_startstop_never_interrupts_metered_delivery(monkeypatch, flag):
+    """GX dropped StartStop twice on 27 December while all other topics refreshed."""
+    bal, send, writes, clock = setup_meter(monkeypatch, cap=25, SetCurrent=12, ev2=11, out2=24)
+    bal.startup = False
+    send()
+    for step in range(12):
+        if step == 8:  # The flag has now expired; free capacity must not cause a ramp.
+            phase_event(bal, clock, out2=16)
+        clock.now += 5 if flag == "null" else 10
+        for key in lb.PATHS:
+            if key != "StartStop":
+                bal._message(None, None, SimpleNamespace(
+                    topic="N/site/" + lb.PATHS[key], retain=False,
+                    payload=json.dumps({"value": bal.samples[key][0]}).encode()))
+        if flag == "null":
+            phase_event(bal, clock, StartStop=None)
+        bal.permit()
+    assert not writes()  # Neither paused nor ramped.
+    assert bal.permit()
+    phase_event(bal, clock, out2=27)
+    assert writes() == [("SetCurrent", 9)]
+
+
+def test_metered_draw_does_not_override_a_requested_pause(monkeypatch):
+    bal, send, writes, clock = setup_meter(monkeypatch, cap=25, SetCurrent=12, ev2=11, out2=16)
+    bal.startup = False
+    send()
+    send(1, out2=36)
+    assert writes()[-1] == ("StartStop", 0)
+    phase_event(bal, clock, StartStop=None, out2=16)
+    assert not bal.permit()
+    assert ("StartStop", 1) not in writes()

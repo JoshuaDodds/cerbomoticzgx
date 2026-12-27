@@ -16,6 +16,10 @@ REFRESH_TIMEOUT = 45
 STARTSTOP_GRACE = 30  # One extra GX refresh for a previously confirmed enable.
 PHASE_TIMEOUT = 6
 ACK_TIMEOUT = 6
+# A setpoint takes about 4-7 s to echo through the GX and the car then needs a few more
+# seconds to respond. Let that finish for a marginal excess. A severe one keeps ACK_TIMEOUT.
+RESPONSE_TIMEOUT = 30
+SEVERE_OVERLOAD = 1.10
 ENABLE_DWELL = 10
 RAMP_DWELL = 5
 ENABLE_SETTLE = 30  # Allow local EVCS negotiation and ABB phase reporting.
@@ -104,7 +108,7 @@ class Balancer:
         self.last_pilot_request = None
         self.startup = True
         self.hydrated = False
-        self.report = self.rise = self.over = self.boot = None
+        self.report = self.rise = self.over = self.severe = self.boot = None
         self.ready_since = None
         self.ramp_until = 0
         self.enabled_at = None
@@ -143,7 +147,7 @@ class Balancer:
             self.samples.clear()
             self.pending.clear()
             self.last_pilot_request = None
-            self.rise = self.over = self.ready_since = None
+            self.rise = self.over = self.severe = self.ready_since = None
         self.wake.set()
 
     def _message(self, client, userdata, msg):
@@ -181,7 +185,8 @@ class Balancer:
         # QoS 0 avoids replaying an old enable/increase after reconnect.
         previous = self.pending.get(key)
         if previous and previous[0] == value:
-            retry = 2 if now - previous[2] < ACK_TIMEOUT else 15
+            retry = 2 if now - previous[2] < ACK_TIMEOUT else (
+                ACK_TIMEOUT if key == "SetCurrent" else 15)
             if now - previous[1] < retry:
                 return
         since = previous[2] if previous and previous[0] == value else now
@@ -285,7 +290,15 @@ class Balancer:
             and now - last_enable[1] < REFRESH_TIMEOUT + STARTSTOP_GRACE
             and "StartStop" not in self.pending
         )
-        if delayed_enable:
+        # GX can stop reporting StartStop for over a minute while every other topic refreshes.
+        # Metered draw proves the station is on, so an absent flag must not end a live charge.
+        # As with a delayed refresh, this supports reductions and pauses but never increases.
+        drawing = (
+            "StartStop" not in values and self.hydrated
+            and self.pending.get("StartStop", (None,))[0] != 0
+            and any(values.get(f"ev{i}", 0) > 0.5 for i in range(1, 4))
+        )
+        if delayed_enable or drawing:
             values["StartStop"] = 1
         try:
             if now >= self._phase_deadline():
@@ -358,7 +371,7 @@ class Balancer:
             self.released = False
         if (self.released and not self.startup and not delivering and draw < 1
                 and not self.pending and not overloaded and current <= self.ceiling):
-            self.rise = self.over = None
+            self.rise = self.over = self.severe = None
             return dict(state, reason="Available if charging starts")
         settling_with_capacity = settling and target >= state["minimum"]
         if (active and (delivering or settling_with_capacity) and not self.startup and not overloaded
@@ -370,10 +383,19 @@ class Balancer:
                 self.over = now
         else:
             self.over = None
+        if peak > self.cap * SEVERE_OVERLOAD or draw > self.ceiling + 0.5:
+            if self.severe is None:
+                self.severe = now
+        else:
+            self.severe = None
         pending = self.pending.get("SetCurrent")
         failed = (pending and pending[0] < current and current > target
-                  and now - pending[2] >= ACK_TIMEOUT)
-        if not target or failed or (self.over is not None and now - self.over >= ACK_TIMEOUT):
+                  and now - pending[2] >= RESPONSE_TIMEOUT)
+        overdue = (
+            (self.over is not None and now - self.over >= RESPONSE_TIMEOUT)
+            or (self.severe is not None and now - self.severe >= ACK_TIMEOUT)
+        )
+        if not target or failed or overdue:
             self.rise = self.ready_since = None
             if failed and not active:
                 self.pending.pop("SetCurrent", None)
@@ -422,9 +444,12 @@ class Balancer:
             self._write("SetCurrent", request, now, self._reason(state, cause))
             self.rise = now
             return dict(state, reason="Verifying current limit")
-        if delayed_enable:
+        if delayed_enable or drawing:
             self.rise = self.ready_since = None
-            return dict(state, reason="Waiting for EVCS enable readback")
+            # Outside the short refresh grace, metered delivery is the enable evidence. Report
+            # it so a long GX gap cannot hold up the EV controller's own supervision.
+            return dict(state, permitted=not delayed_enable,
+                        reason="Waiting for EVCS enable readback")
         if pending:
             if now - pending[2] >= ACK_TIMEOUT:
                 self.pending.pop("SetCurrent")

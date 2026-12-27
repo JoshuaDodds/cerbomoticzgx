@@ -56,6 +56,9 @@ TELEMETRY_HYDRATION_SETTLE_S = 2
 EV_PV_REMINDER_VOLTS_PER_PHASE = 230.0
 EV_PV_REMINDER_PHASES = 3
 PV_SURPLUS_REMINDER_LIVE_FRESH_S = 90
+# Tesla briefly reports Disconnected when the EVCS pauses, although the cable is still in.
+PLUG_REMINDER_CONFIRM_S = 180
+PLUG_REMINDER_MAX_SAMPLE_GAP_S = 120
 
 # A planner snapshot is refreshed on the normal quarter-hour broker cycle.  A little over one
 # cycle allows ordinary scheduling jitter without permitting an abandoned plan to start a car.
@@ -1154,15 +1157,40 @@ class EvCharger:
             logging.info(f"EvCharger: could not read smart-block suppression: {exc}")
             return False
 
+    def _unplugged_confirmed(self, now: datetime.datetime) -> bool:
+        """Whether the car has read unplugged long enough to justify a reminder.
+
+        One Disconnected sample is not proof: Tesla emits it for a few seconds when the EVCS
+        pauses mid-session. Local draw, any plugged/unknown sample, or a gap in observation
+        restarts the confirmation. This affects notifications only, never charge control.
+        """
+        now_ts = now.timestamp()
+        if not self._pushed_vehicle_is_unplugged() or self._local_charger_draw() is True:
+            self._plug_reminder_unplugged_since = None
+            return False
+        since = getattr(self, "_plug_reminder_unplugged_since", None)
+        last_seen = getattr(self, "_plug_reminder_last_sample", None)
+        self._plug_reminder_last_sample = now_ts
+        if (since is None or last_seen is None
+                or not 0 <= now_ts - last_seen <= PLUG_REMINDER_MAX_SAMPLE_GAP_S):
+            self._plug_reminder_unplugged_since = now_ts
+            return False
+        return now_ts - since >= PLUG_REMINDER_CONFIRM_S
+
     def _maybe_send_plug_reminder(self, smart: dict) -> None:
         """Send at most one non-critical plug reminder for one job/deadline.
 
-        This routine consumes only the already-loaded plan and pushed plug state. Notification
+        This routine consumes only the already-loaded plan, pushed plug state and local charger
+        meters. The unplugged state must be sustained (see ``_unplugged_confirmed``). Notification
         and filesystem failures are swallowed so reminder convenience can never block control.
         """
         if not is_truthy(retrieve_setting("EV_PLUG_REMINDER_ENABLED"), False):
             return
-        if not smart.get("actionable") or not self._pushed_vehicle_is_unplugged():
+        # Sample on every tick so confirmation is normally complete before the reminder is due.
+        if not self._unplugged_confirmed(
+                smart.get("now") or datetime.datetime.now(datetime.timezone.utc)):
+            return
+        if not smart.get("actionable"):
             return
         plan = smart["plan"]
         job = smart["job"]

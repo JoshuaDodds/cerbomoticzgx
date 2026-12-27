@@ -301,6 +301,10 @@ Copyright 2022, 2023, 2024, 2025, 2026 Joshua Dodds - All Rights Reserved.
 
 - **December 2026 EVCS configuration** — The load balancer now uses `EV_CHARGER_MAX_AMPS` for combined per-phase demand. The previous fixed target was 24 A. Set 24 to retain that margin or 25 to use the full nominal 25 A rating. Restart to apply.
 
+- **December 2026 plug-in reminder** — The smart-charge reminder now requires the car to read unplugged for 3 continuous minutes with no local charger draw. Tesla can briefly report a disconnect when the EVCS pauses, which previously sent a reminder while the car was plugged in. Restart to apply.
+
+- **27 December 2026 charging interruptions** — The EVCS balancer no longer pauses a charge for a marginal overload (up to 10% above the configured per-phase budget) while its reduction is still taking effect. It allows 30 seconds for the charger and car to respond. A larger overload still pauses after six seconds. A missing EVCS enable flag no longer stops a charge the meters show is running. Restart to apply.
+
 - **December 2026 Smart Charge completion** — Scheduled jobs recognize a Tesla Complete report or Start reply for the current job at a matching limit when SOC is within one percentage point of the goal. This avoids repeated top-ups from fractional SOC differences. After release the idle EVCS continues reporting available capacity without following ordinary house-load changes.
 
 ## Power Flow update · 2026-12-15

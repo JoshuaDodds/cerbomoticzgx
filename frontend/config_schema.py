@@ -147,7 +147,7 @@ CONFIG_SCHEMA = [
             {"key": "EV_ALLOW_ESS_DISCHARGE", "label": "Allow home battery to charge EV", "type": "bool",
              "desc": "Permit planned home-battery discharge into the EV. Off avoids conversion loss and battery wear and is recommended."},
             {"key": "EV_PLUG_REMINDER_ENABLED", "label": "EV plug-in reminder", "type": "bool",
-             "desc": "Send one normal-priority Pushover reminder when an unplugged car must be connected for its upcoming plan."},
+             "desc": "Send one normal-priority Pushover reminder when the car has stayed unplugged for 3 minutes and must be connected for its upcoming plan."},
             {"key": "EV_PLUG_REMINDER_LEAD_MINUTES", "label": "Plug reminder lead (min)", "type": "int",
              "desc": "How long before the planned plug-by time to send the non-critical reminder."},
             {"key": "EV_PV_SURPLUS_REMINDER_ENABLED", "label": "PV plug-in nudge", "type": "bool",
