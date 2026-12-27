@@ -99,3 +99,6 @@ prices.png
 
 # ESS performance history (per-cycle NDJSON logs)
 data/
+
+# Local agent settings
+.claude/
