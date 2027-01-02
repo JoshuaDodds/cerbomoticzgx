@@ -1613,7 +1613,8 @@ def test_settlement_ignores_extra_cycle_within_same_slot(monkeypatch, tmp_path):
     def settle(now, imp_cost, soc):
         _settle_with_fresh_grid(
             res, batt_soc=soc,
-            today_actuals={"imp_kwh": 0.0, "imp_cost": imp_cost, "exp_kwh": 0.0, "exp_rev": 0.0},
+            today_actuals={"imp_kwh": imp_cost, "imp_cost": imp_cost,  # 1 EUR/kWh
+                           "exp_kwh": 0.0, "exp_rev": 0.0},
             now=now)
 
     def settlements():

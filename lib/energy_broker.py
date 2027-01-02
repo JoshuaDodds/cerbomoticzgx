@@ -77,6 +77,10 @@ _EV_POWER_COHERENCE_TOLERANCE_W = 500.0
 _LEGACY_UNCLASSIFIED_LOAD_MAX_W = 6000.0
 _METER_DELTA_MARGIN = 1.25
 _METER_DELTA_RESOLUTION_KWH = 0.05
+# Settlement money deltas larger than this price times the slot's energy, plus
+# the tolerance, are counter resets or lag, not real costs.
+_MAX_ABS_PRICE_EUR_KWH = 2.0
+_MONEY_DELTA_TOLERANCE_EUR = 0.10
 
 
 def _is_truthy(value: str | None, default: bool) -> bool:
@@ -3567,8 +3571,25 @@ def _settle_prior_slot(
                 'recovery' if grid_fresh else 'stale')
 
             imp_kwh, exp_kwh = _diff('day_import_kwh'), _diff('day_export_kwh')
-            imp_cost = _diff('day_import_cost', signed=True)
-            exp_rev = _diff('day_export_reward', signed=True)
+
+            def _money_diff(key, kwh):
+                """Signed cost/reward delta, trusted only alongside its kWh delta.
+
+                Tibber's daily counters do not all reset at the same moment. The
+                first cycle after midnight can still carry yesterday's cost total,
+                so the next diff would book minus a whole day's cost as one slot.
+                Reject the money delta when the paired energy counter reset, or
+                when it is larger than any price could explain for that energy.
+                """
+                d = _diff(key, signed=True)
+                if d is None or kwh is None:
+                    return None
+                if abs(d) > kwh * _MAX_ABS_PRICE_EUR_KWH + _MONEY_DELTA_TOLERANCE_EUR:
+                    return None
+                return d
+
+            imp_cost = _money_diff('day_import_cost', imp_kwh)
+            exp_rev = _money_diff('day_export_reward', exp_kwh)
             pv_kwh = _diff('pv_kwh')
             load_act_wh = _diff('load_actual_wh')   # cumulative Wh delta -> per-slot load
             if load_act_wh is None:

@@ -15,6 +15,19 @@ sys.path.append(os.getcwd())
 from lib.ai_powered_ess import OptimizationEngine, control_action_for
 from lib import ai_powered_ess
 
+
+@pytest.fixture(autouse=True)
+def _legacy_export_tariff(monkeypatch):
+    """These scenarios price exports under the pre-2027 rules.
+
+    Their prices are built relative to the current time, so without this pin they
+    would switch to spot-only export pricing once the real cutover passes.
+    2027 export pricing is covered in test_94_ess_tariff.py.
+    """
+    from lib import ess_tariff
+    monkeypatch.setattr(ess_tariff, 'CUTOVER', datetime(2100, 1, 1, tzinfo=ess_tariff.AMSTERDAM))
+
+
 class TestAIPoweredESS(unittest.TestCase):
     def setUp(self):
         self.engine = OptimizationEngine()

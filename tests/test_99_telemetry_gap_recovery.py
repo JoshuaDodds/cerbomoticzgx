@@ -113,3 +113,58 @@ def test_small_provider_clock_skew_is_fresh_but_stale_or_far_future_is_not():
     assert timestamp_fresh((now + timedelta(seconds=3)).isoformat(), now)
     assert not timestamp_fresh((now + timedelta(minutes=5)).isoformat(), now)
     assert not timestamp_fresh((now - timedelta(minutes=5)).isoformat(), now)
+
+
+def test_midnight_cost_counter_lag_does_not_book_false_gain(monkeypatch, tmp_path):
+    """The first cycle after midnight can still carry yesterday's cost total."""
+    from test_energy_broker import DummyState
+    from lib import energy_broker as broker, ess_cost_basis as basis
+
+    state = DummyState({'c1_daily_yield': 0, 'c2_daily_yield': 0})
+    monkeypatch.setattr(broker, 'STATE', state)
+    monkeypatch.setattr(broker, 'retrieve_setting', lambda key: str(tmp_path) if key == 'HISTORY_DIR' else None)
+    monkeypatch.setattr(broker, '_LAST_SLOT_PATH', str(tmp_path / 'snapshot.json'))
+    monkeypatch.setattr(basis, '_path', lambda: str(tmp_path / 'basis.json'))
+    result = {'control_action': 'IDLE', 'slot_duration_h': .25,
+              'schedule': [{'price': .2, 'sell': .08, 'grid_energy': 0}]}
+    tz = timezone(timedelta(hours=1))
+
+    def settle(now, imp_kwh, imp_cost):
+        state.set('tibber_last_update', now.isoformat())
+        broker._settle_prior_slot(result, batt_soc=40, now=now, today_actuals={
+            'imp_kwh': imp_kwh, 'imp_cost': imp_cost, 'exp_kwh': 0, 'exp_rev': 0})
+
+    settle(datetime(2026, 12, 31, 23, 45, 1, tzinfo=tz), 66.0, 14.0)
+    # Stale totals at the first cycle of the new day, reset by the next one.
+    settle(datetime(2027, 1, 1, 0, 0, 2, tzinfo=tz), 66.5, 14.1)
+    settle(datetime(2027, 1, 1, 0, 15, 1, tzinfo=tz), 0.5, 0.1)
+    settle(datetime(2027, 1, 1, 0, 30, 1, tzinfo=tz), 1.0, 0.2)
+    rows = [json.loads(line) for line in (tmp_path / 'ess-2027-01-01.ndjson').read_text().splitlines()
+            if json.loads(line).get('kind') == 'settlement']
+    reset = next(r for r in rows if r['slot_end'].startswith('2027-01-01T00:15'))
+    assert reset['actual_cost'] is None and reset['actual_net_eur'] is None
+    after = next(r for r in rows if r['slot_end'].startswith('2027-01-01T00:30'))
+    assert after['actual_cost'] == pytest.approx(.1)
+    assert all(r['actual_net_eur'] is None or abs(r['actual_net_eur']) < 1 for r in rows)
+
+
+def test_cost_jump_without_matching_energy_is_rejected(monkeypatch, tmp_path):
+    from test_energy_broker import DummyState
+    from lib import energy_broker as broker, ess_cost_basis as basis
+
+    state = DummyState({'c1_daily_yield': 0, 'c2_daily_yield': 0})
+    monkeypatch.setattr(broker, 'STATE', state)
+    monkeypatch.setattr(broker, 'retrieve_setting', lambda key: str(tmp_path) if key == 'HISTORY_DIR' else None)
+    monkeypatch.setattr(broker, '_LAST_SLOT_PATH', str(tmp_path / 'snapshot.json'))
+    monkeypatch.setattr(basis, '_path', lambda: str(tmp_path / 'basis.json'))
+    result = {'control_action': 'IDLE', 'slot_duration_h': .25,
+              'schedule': [{'price': .2, 'sell': .08, 'grid_energy': 0}]}
+    tz = timezone(timedelta(hours=1))
+    for minute, kwh, cost in ((0, 10.0, 2.0), (15, 10.5, -12.0)):
+        now = datetime(2027, 1, 2, 10, minute, 1, tzinfo=tz)
+        state.set('tibber_last_update', now.isoformat())
+        broker._settle_prior_slot(result, batt_soc=40, now=now, today_actuals={
+            'imp_kwh': kwh, 'imp_cost': cost, 'exp_kwh': 0, 'exp_rev': 0})
+    row = [json.loads(line) for line in (tmp_path / 'ess-2027-01-02.ndjson').read_text().splitlines()][-1]
+    assert row['actual_import_kwh'] == pytest.approx(.5)
+    assert row['actual_cost'] is None

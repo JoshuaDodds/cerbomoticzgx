@@ -3,6 +3,10 @@
 Notable behavior changes, fixes and incidents, newest first. Longer reviews and
 incident reports sit alongside this file.
 
+## January 2027
+
+- **2 January 2027 midnight settlement** — The first 15-minute settlement of each day no longer books minus the previous day's import cost as a gain. Tibber's daily cost counter can reset one cycle later than the kWh counter, which produced a false €8–25 gain at 00:00 on every day from 22 December 2026 to 1 January 2027. A cost or reward change now counts only alongside a valid kWh change of plausible size; otherwise the slot's money is left unknown. Existing history rows are unchanged. Restart to apply.
+
 ## December 2026
 
 - **27 December 2026 charging interruptions** — The EVCS balancer no longer pauses a charge for a marginal overload (up to 10% above the configured per-phase budget) while its reduction is still taking effect. It allows 30 seconds for the charger and car to respond. A larger overload still pauses after six seconds. A missing EVCS enable flag no longer stops a charge the meters show is running. Restart to apply.
