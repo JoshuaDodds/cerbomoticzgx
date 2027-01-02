@@ -80,14 +80,21 @@ before both EV readings, a temporary reduction remains possible.
   overloaded phase until the feeder recovers or a lower ABB reading and a
   subsequent feeder measurement show the response. A larger overload can
   still demand an immediate further reduction. Pause via StartStop if capacity
-  is below the higher of 6 A and the device minimum, or if measured overload,
-  equipment overcurrent or a missing required reduction readback persists for
-  six seconds. Action logs include the reason and limiting
-  phase when available.
+  is below the higher of 6 A and the device minimum. Also pause after six
+  seconds of severe overload (more than 10% above the configured target) or
+  equipment overcurrent, and after 30 seconds of a marginal overload or a missing
+  reduction readback. On 27 December 2026 setpoints took about 4–7 seconds to echo
+  through the GX, so a six-second limit paused charges at 25.1–25.8 A before the car
+  could respond. Pause logs identify the cause and show the ceiling, requested and
+  confirmed pilot, ABB currents and both feeders, with sample ages.
 - Require fresh measurements and stable capacity before enabling. While a
   car draws current, the EV controller permits local MQTT increases for up
   to 30 seconds per authorization. Stop cancels permission. Initial enable still requires ten seconds
-  of stable capacity. During delivery, wait five seconds after setpoint readback
+  of stable capacity. Starts and increases reserve 1 A per phase by default
+  (`EVCS_RAMP_RESERVE_AMPS`). Recovery after a protective pause starts at
+  the lower available setting, capped at 12 A or the device minimum if higher.
+  An increase after enable requires a post-enable ABB delivery sample and
+  observations from both feeders. During delivery, wait five seconds after setpoint readback
   with at least 1 A free on both feeders. A temporary dip in the rounded ABB
   allowance blocks increases without resetting that timer. When both the ABB
   and live capacity calculations permit it, increase by 1 A with 1–5 A spare, 2 A with 6–8 A spare,
@@ -96,6 +103,12 @@ before both EV readings, a temporary reduction remains possible.
 - The worker cannot start a car on its own. Only current authorization from
   manual, scheduled or surplus control may request enable. A protective pause
   preserves the job and Grid assist. Explicit Stop retains priority.
+- A previously confirmed ON status can miss one extra GX refresh (30 seconds)
+  if only StartStop is late. During that interval the controller can reduce
+  current or pause. Beyond that, or if the flag is invalid, metered EV draw above
+  0.5 A counts as evidence that the station is on. This permits reductions and pauses,
+  never increases, and never overrides a requested pause. Without draw a missing flag
+  still pauses. Other invalid values and disconnections take effect immediately.
 - Missing or invalid data blocks increases. After startup hydration, unavailable
   measurements or lost source status request a pause when MQTT is reachable.
   Each of the grid and AC-out streams must deliver current or power within

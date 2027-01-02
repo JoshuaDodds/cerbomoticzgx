@@ -137,6 +137,7 @@ function activateTab(tabName) {
   panel.classList.add("active");
   syncMobileNavState();
   if (tabName === "victron") requestVictronScheduleRefresh();
+  if (tabName === "trends") refreshWeeklyBaseline();
   if (tabName === "logs") connectLogsStream(); else disconnectLogsStream();
 }
 
@@ -548,7 +549,9 @@ function renderStatus(plan) {
   updateMobileKeyStat(currentCA(c), soc);
   strip.appendChild(kv(chipFor(currentCA(c)), "", "status-action"));   // action chip is self-explanatory — no label
   strip.appendChild(kv((soc != null ? Number(soc).toFixed(1) : "—") + "%", "battery SoC"));
-  strip.appendChild(kv("€" + Number(price || 0).toFixed(3), "price /kWh", "status-price"));
+  const priceChip = kv(price == null ? "—" : "€" + Number(price).toFixed(3), "price /kWh", "status-price");
+  strip.appendChild(priceChip);
+  bindHeaderTariff(priceChip, plan);
   // Today + Month header chips: signed €, green (+) profit / red (−) loss, no word.
   if (tNet != null) strip.appendChild(kv(netSigned(-tNet), "Today"));   // tNet is cost-positive
   const mtd = plan.mtd_net;
@@ -636,14 +639,6 @@ function renderDecision(plan) {
   const cact = currentCA(c);
   const reason = pick(c.reason, lastLive && lastLive.reason);
   const price = c.price;  // 15-min plan price
-  const sp = Number(pick(c.applied_setpoint, lastLive && lastLive.setpoint_w) || 0);
-
-  let control;
-  if (cact === "BUY" && Math.abs(sp) < 50) control = "Charge schedule active";
-  else if (sp < -50) control = `export ${fmtPower(-sp)}`;
-  else if (sp > 50) control = `import ${fmtPower(sp)}`;
-  else control = "idle (0 W)";
-
   const feedIn = (liveOn() && lastLive.feed_in_state)
     ? (String(lastLive.feed_in_state).startsWith("limited") ? "ON (0 W)" : "off")
     : (c.limit_feed_in ? "ON (0 W)" : "off");
@@ -664,6 +659,8 @@ function renderDecision(plan) {
     batteryState = bw > 50 ? "charging (Victron-managed)"
                  : bw < -50 ? "powering loads / exporting"
                  : "idle (Victron-managed)";
+  } else if (cact === "BUY" && !(liveOn() && Number(lastLive.batt_w) > 50)) {
+    batteryState = "grid charging planned";
   } else {
     batteryState = CONTROL_BATTERY[cact] || "—";
   }
@@ -675,7 +672,6 @@ function renderDecision(plan) {
   row.innerHTML =
     item("Price", "€" + Number(price || 0).toFixed(4)) +
     item("Battery", batteryState) +
-    item("Scheduled Charging", control) +
     item("PV Cap", feedIn) +
     item("Grid Setpoint", liveSetpoint);
   box.appendChild(row);
@@ -721,6 +717,11 @@ function renderDaySummary(plan) {
     r.innerHTML = cells("Day total", kwh(d.combined.import_kwh), eur(d.combined.import_cost),
       kwh(d.combined.export_kwh), eur(d.combined.export_rev), netHtml(d.net));
     box.appendChild(r);
+    if (d.export_price_missing) {
+      const notice = el("div", "muted");
+      notice.textContent = "Net cost unavailable while a forecast export price is missing.";
+      box.appendChild(notice);
+    }
   };
 
   // Today — actuals so far + forecast for the rest, then today's own total.
@@ -730,7 +731,8 @@ function renderDaySummary(plan) {
     if (today.actual) {
       sub("Actual", today.actual, today.actual.import_cost - today.actual.export_rev);
       if (today.forecast_available !== false) {
-        sub("Forecasted", today.forecast, today.forecast.import_cost - today.forecast.export_rev);
+        sub("Forecasted", today.forecast,
+          today.export_price_missing ? null : today.forecast.import_cost - today.forecast.export_rev);
       } else {
         const warning = el("div", "muted");
         warning.textContent = "Forecast unavailable — measured totals remain available.";
@@ -911,15 +913,32 @@ function slotDetail(s) {
           ? `${evSocStart.toFixed(1)}% → ${evSocEnd.toFixed(1)}%` : "—"}</div>`;
     }
   }
-  d.innerHTML = `<div><b>${chipFor(caOf(s))}</b> &nbsp; ${s.reason || ""}</div>
+  const rate = value => value == null ? "—" : `€${Number(value).toFixed(4)}`;
+  const execution = s.execution_detail
+    ? `<div class="slot-execution-note">${escapeHtml(s.execution_detail)}</div>`
+    : "";
+  const plannedCost = s.planned_net_eur == null ? null : -Number(s.planned_net_eur);
+  const meterCost = s.actual_cost == null || s.actual_reward == null
+    ? null : Number(s.actual_cost) - Number(s.actual_reward);
+  const comparison = settled ? `
+      <div><small>Planned action</small>${escapeHtml(s.planned_control_action || "—")}</div>
+      <div><small>Final controller instruction</small>${escapeHtml(s.final_controller_action || "—")}</div>
+      <div><small>Planned net grid energy (+import / −export)</small>${s.planned_grid_kwh == null ? "—" : fmtGrid(s.planned_grid_kwh) + " kWh"}</div>
+      <div><small>Measured grid import / export</small>${kwh(s.actual_import_kwh)} / ${kwh(s.actual_export_kwh)}</div>
+      <div><small>Planned net cost</small>${netHtml(plannedCost)}</div>
+      <div><small>Meter-based net cost</small>${netHtml(meterCost)}</div>` : `
+      <div><small>Planned net grid energy (+import / −export)</small>${s.grid_energy == null ? "—" : fmtGrid(s.grid_energy) + " kWh"}</div>`;
+  const explanation = settled ? s.planned_reason : s.reason;
+  d.innerHTML = `<div><b>${chipFor(escapeHtml(caOf(s)))}</b>${explanation ? ` &nbsp; ${escapeHtml(explanation)}` : ""}</div>
+    ${execution}
     <div class="grid">
-      <div><small>buy / sell</small>€${Number(s.price || 0).toFixed(4)} / €${Number(s.sell || s.price || 0).toFixed(4)}</div>
+      <div><small>Buy / sell (per kWh)</small>${rate(s.price)} / ${rate(s.export_price_available === false ? null : s.sell)}</div>
+      ${comparison}
       <div><small>Home battery SoC</small>${socPair(s.soc_start, s.soc_end)}</div>
-      <div><small>grid (+imp/−exp)</small>${fmtGrid(s.grid_energy)} kWh</div>
       <div><small>production</small>${s.pv != null ? Number(s.pv).toFixed(2) + " kWh" : "—"}</div>
       <div><small>consumption</small>${s.load != null ? Number(s.load).toFixed(2) + " kWh" : "—"}</div>
       ${evDetail}
-      <div><small>reason code</small>${s.reason_code || "—"}</div>
+      <div><small>reason code</small>${escapeHtml(s.reason_code || "—")}</div>
     </div>`;
   return d;
 }
@@ -1013,7 +1032,7 @@ function makeForecastedLedgerRow(plan) {
 function makeSlotRow(s) {
   const sr = el("div", "slot-row" + (s.is_current ? " current" : ""));
   const g = s.grid_energy == null ? null : Number(s.grid_energy);
-  const sell = Number(s.sell != null ? s.sell : s.price);
+  const sell = s.export_price_available === false || s.sell == null ? null : Number(s.sell);
   const imp = g > 0 ? g : 0;
   const exp = g < 0 ? -g : 0;
   const settled = !!s.settled;
@@ -1027,7 +1046,7 @@ function makeSlotRow(s) {
   const slotNet = settled
     ? (s.incomplete || s.actual_cost == null || s.actual_reward == null
       ? null : Number(s.actual_cost) - Number(s.actual_reward))
-    : imp * Number(s.price) - projExp * sell;
+    : (projExp > 0 && !Number.isFinite(sell) ? null : imp * Number(s.price) - projExp * sell);
   const gridStr = fmtGrid(g);
   const gridCell = idleStore ? `<span class='muted'>${gridStr}</span>` : gridStr;
   const evEnergy = Number(settled ? s.actual_ev_kwh : s.planned_ev_kwh);
@@ -1042,10 +1061,14 @@ function makeSlotRow(s) {
   const evTag = evEnergy > (settled ? 0.02 : 0.001)
     ? `<span class="ev-slot-tag ${settled ? "ev-actual" : `ev-supply-${evSupply}${s.ev_tentative ? " ev-tentative" : ""}`}" title="${settled ? actualTimingTitle : "Planned EV energy"}">EV ${settled ? `${evEnergy.toFixed(2)} kWh actual` : evKw > 0 ? `${evKw.toFixed(1)} kW` : `${evEnergy.toFixed(2)} kWh`}</span>`
     : "";
+  const executionTag = settled && s.execution_status
+    ? `<span class="slot-execution-tag" title="${escapeHtml(s.execution_detail || s.execution_status)}">${escapeHtml(s.execution_status)}</span>`
+    : (!settled && projExp > 0 && !Number.isFinite(sell)
+      ? '<span class="slot-execution-tag">Export price unavailable</span>' : "");
   sr.innerHTML =
     `<span><span class="slot-dot" style="background:var(--${slotColorVar(s)})"></span>${s.time.slice(11, 16)}</span>` +
-    `<span>${caOf(s)}${evTag}</span>` +
-    `<span class="col-num">€${Number(s.price || 0).toFixed(3)}</span>` +
+    `<span>${escapeHtml(caOf(s))}${executionTag}${evTag}</span>` +
+    `<span class="col-num">${s.price == null ? "—" : `€${Number(s.price).toFixed(3)}`}</span>` +
     `<span class="col-num">${gridCell}</span>` +
     `<span class="col-num">${prodCell(s.pv)}</span>` +
     `<span class="col-num">${consCell(s.load)}</span>` +
@@ -1435,6 +1458,45 @@ async function loadConfig() {
 
 // Optional view modules (powerflow.js / charts.js). Called defensively so a
 // failure in a module can never break the core dashboard render.
+function headerTariffText(plan, now = Date.now()) {
+  const current = plan?.current;
+  const expires = current?.price_valid_until ? Date.parse(current.price_valid_until) : null;
+  if (!current || plan.stale || (Number.isFinite(expires) && now >= expires)) {
+    return "Tariff prices unavailable";
+  }
+  const rate = value => value == null || !Number.isFinite(Number(value))
+    ? "unavailable" : `${(Number(value) * 100).toFixed(2)}¢/kWh`;
+  const sell = current.export_price_available === false ? null : current.sell;
+  return `Buy ${rate(current.price)} · Sell ${rate(sell)}${Number(sell) < 0 ? " (export costs money)" : ""}`;
+}
+
+function bindHeaderTariff(chip, plan) {
+  const tip = el("div", "header-tariff-tooltip");
+  tip.id = "header-tariff-tooltip";
+  tip.setAttribute("role", "tooltip");
+  tip.setAttribute("popover", "manual");
+  chip.tabIndex = 0;
+  chip.setAttribute("aria-describedby", tip.id);
+  chip.appendChild(tip);
+
+  const show = () => {
+    tip.textContent = headerTariffText(plan);
+    tip.showPopover();
+    const rect = chip.getBoundingClientRect();
+    tip.style.top = `${rect.bottom + 5}px`;
+    tip.style.left = `${Math.max(8, Math.min(rect.left, document.documentElement.clientWidth - tip.offsetWidth - 8))}px`;
+  };
+  chip.addEventListener("pointerenter", show);
+  chip.addEventListener("focus", show);
+  chip.addEventListener("pointerleave", () => {
+    if (document.activeElement !== chip) tip.hidePopover();
+  });
+  chip.addEventListener("blur", () => tip.hidePopover());
+  chip.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") tip.hidePopover();
+  });
+}
+
 function safeRenderPowerFlow() {
   try { if (window.renderPowerFlow) window.renderPowerFlow("powerflow", lastLive, lastPlan); }
   catch (e) { /* isolated: module failure must not affect the rest */ }
@@ -1497,8 +1559,9 @@ function renderEvcsBalance(live) {
     update("evcs-reason", previous ? "Last capacity · awaiting live data" : "Waiting for live capacity");
     return;
   }
-  update("evcs-available", `${b.allowed} A`);
-  update("evcs-source", evcsReason(b, phase));
+  const reserveLimited = Number.isFinite(b.ramp_target) && b.ramp_target < b.allowed;
+  update("evcs-available", `${reserveLimited ? b.ramp_target : b.allowed} A`);
+  update("evcs-source", reserveLimited ? "Household ramp reserve" : evcsReason(b, phase));
   update("evcs-setting", `${b.setpoint} A`);
   update("evcs-max", Number.isFinite(b.evcs_max) ? `Max ${b.evcs_max} A` : `Limit ${b.maximum} A`);
   update("evcs-house-label", `House on L${b.limiting}`);
@@ -2854,6 +2917,41 @@ async function refreshMonthly() {
     const r = await fetch("/api/history/month").then((x) => x.json());
     if (window.renderMonthlyChart) renderMonthlyChart("monthly-chart", (r && r.days) || []);
   } catch (e) { /* leave the placeholder */ }
+}
+
+async function refreshWeeklyBaseline() {
+  const summary = $("#weekly-baseline-summary");
+  const details = $("#weekly-baseline-details");
+  if (!summary || !details) return;
+  details.hidden = true;
+  summary.textContent = "Loading comparison…";
+  try {
+    const response = await fetch("/api/history/baseline");
+    if (!response.ok) throw new Error("Weekly comparison unavailable");
+    const report = await response.json();
+    const period = `${report.start} to ${report.end} · ${report.matched_quarters} of ${report.expected_quarters} intervals`;
+    if (!report.available) {
+      summary.textContent = `${period}. Waiting for measured energy, prices and battery data.`;
+      return;
+    }
+    const money = (amount) => `€${Math.abs(amount).toFixed(2)}`;
+    const savings = report.savings_eur;
+    const impact = savings > 0 ? `${money(savings)} estimated savings` :
+      savings < 0 ? `${money(savings)} estimated extra cost` : "No estimated difference";
+    summary.textContent = `${impact} after adjusting for stored energy · ${period}`;
+    const net = (amount) => `${money(amount)} ${amount < 0 ? "credit" : "cost"}`;
+    const adjustment = report.stored_energy_adjustment_eur;
+    $("#weekly-baseline-costs").textContent =
+      `Measured grid flows ${net(report.measured_grid_cost_eur)} · Solar-first estimate ${net(report.baseline_grid_cost_eur)} · Stored energy adjustment ${adjustment < 0 ? "−" : "+"}${money(adjustment)}`;
+    $("#weekly-baseline-cycling").textContent =
+      `Estimated discharge cycles · Measured ${report.measured_equivalent_cycles.toFixed(2)} · Solar-first ${report.baseline_equivalent_cycles.toFixed(2)}`;
+    const feedInNote = report.avoid_paid_export ? " The baseline applies the configured negative-price feed-in limit." : "";
+    $("#weekly-baseline-method").textContent =
+      `Both costs use matched energy and recorded rates. Solar-first stores surplus PV, supplies the house above the current ${report.reserve_percent}% reserve and buys remaining demand.${feedInNote} Gaps are omitted. Each run starts at measured charge and values remaining energy at the typical buy rate after losses. Cycling is estimated from charge-level changes.`;
+    details.hidden = false;
+  } catch (error) {
+    summary.textContent = "Weekly comparison unavailable.";
+  }
 }
 
 async function refreshForecastAccuracy() {

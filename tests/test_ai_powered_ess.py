@@ -15,6 +15,19 @@ sys.path.append(os.getcwd())
 from lib.ai_powered_ess import OptimizationEngine, control_action_for
 from lib import ai_powered_ess
 
+
+@pytest.fixture(autouse=True)
+def _legacy_export_tariff(monkeypatch):
+    """These scenarios price exports under the pre-2027 rules.
+
+    Their prices are built relative to the current time, so without this pin they
+    would switch to spot-only export pricing once the real cutover passes.
+    2027 export pricing is covered in test_94_ess_tariff.py.
+    """
+    from lib import ess_tariff
+    monkeypatch.setattr(ess_tariff, 'CUTOVER', datetime(2100, 1, 1, tzinfo=ess_tariff.AMSTERDAM))
+
+
 class TestAIPoweredESS(unittest.TestCase):
     def setUp(self):
         self.engine = OptimizationEngine()
@@ -192,7 +205,7 @@ class TestAIPoweredESS(unittest.TestCase):
         )
 
         step = result['schedule'][0]
-        self.assertEqual(step['soc_end'], 50.0)
+        self.assertEqual(step['soc_end'], 55.0)
         self.assertEqual(step['grid_energy'], 0.0)
         self.assertEqual(result['objective_cost_eur'], 0.0)
 
@@ -406,8 +419,8 @@ class TestAIPoweredESS(unittest.TestCase):
         # window as a reason to retain profitable energy through the evening.
         base_time = datetime(2099, 6, 28, 20, 0, tzinfo=tz.UTC)
         prices = [
-            {'start': base_time + timedelta(hours=i), 'total': 0.40, 'level': 'NORMAL'}
-            for i in range(4)
+            {'start': base_time + timedelta(minutes=15 * i), 'total': 0.40, 'energy': 0.40, 'resolution': 'QUARTER_HOURLY', 'level': 'NORMAL'}
+            for i in range(16)
         ]
 
         e = self._arb_engine(terminal_value_factor=1.0)
@@ -425,8 +438,8 @@ class TestAIPoweredESS(unittest.TestCase):
     def test_same_day_horizon_retains_bounded_household_energy(self):
         base_time = datetime(2099, 6, 28, 20, 0, tzinfo=tz.UTC)
         prices = [
-            {'start': base_time + timedelta(hours=i), 'total': 0.40}
-            for i in range(4)
+            {'start': base_time + timedelta(minutes=15 * i), 'total': 0.40, 'energy': 0.40, 'resolution': 'QUARTER_HOURLY'}
+            for i in range(16)
         ]
         engine = self._arb_engine(terminal_value_factor=1.0)
         engine.expected_peak_price = 0.50
@@ -439,7 +452,7 @@ class TestAIPoweredESS(unittest.TestCase):
                     '2' if key == 'ESS_ADAPTIVE_UNKNOWN_HORIZON_HOURS' else None)):
             result = engine.optimize(
                 90.0, prices,
-                load_forecast=[1.0] * len(prices),
+                load_forecast=[0.25] * len(prices),
                 pv_forecast=[0.0] * len(prices))
 
         self.assertIsNotNone(result)

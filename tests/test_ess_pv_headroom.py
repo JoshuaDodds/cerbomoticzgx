@@ -17,10 +17,22 @@ These tests pin that adaptive behaviour so a future change can't silently turn i
 a blind "always precharge from grid".
 """
 import unittest
+
+import pytest
 from datetime import datetime, timedelta
 from dateutil import tz
 
 from lib.ai_powered_ess import OptimizationEngine
+
+
+@pytest.fixture(autouse=True)
+def _legacy_export_tariff(monkeypatch):
+    """These scenarios price exports under the pre-2027 rules, relative to now.
+
+    2027 export pricing is covered in test_94_ess_tariff.py.
+    """
+    from lib import ess_tariff
+    monkeypatch.setattr(ess_tariff, 'CUTOVER', datetime(2100, 1, 1, tzinfo=ess_tariff.AMSTERDAM))
 
 
 def _engine():

@@ -1,4 +1,5 @@
 import math
+from threading import RLock
 
 from paho.mqtt import publish
 from lib.global_state import GlobalStateClient
@@ -11,22 +12,31 @@ float_voltage = float(retrieve_setting('BATTERY_FLOAT_VOLTAGE'))
 max_voltage = float(retrieve_setting('BATTERY_ABSORPTION_VOLTAGE'))
 battery_full_voltage = float(retrieve_setting('BATTERY_FULL_VOLTAGE'))
 
-def ac_power_setpoint(watts: str = None, override_ess_net_mettering=True, silent: bool = False):
-    # disable net metering overide whenever power setpoint returns to zero
-    if watts == "0.0":
-        publish_message(Topics['system0']['ess_net_metering_overridden'], message="False", retain=True)
+grid_setpoint_writer = RLock()
 
-    if watts:
-        _msg = f"{{\"value\": {watts}}}"
 
+def manual_grid_setpoint_active():
+    return str(STATE.get('manual_grid_setpoint_active')).lower() in ('true', '1')
+
+
+def ac_power_setpoint(watts: str = None, override_ess_net_mettering=True, silent: bool = False,
+                      *, manual: bool = False):
+    with grid_setpoint_writer:
+        if not watts or (manual_grid_setpoint_active() and not manual):
+            return
+        if watts == "0.0":
+            publish_message(Topics['system0']['ess_net_metering_overridden'], message="False", retain=True)
         if override_ess_net_mettering:
             publish_message(Topics['system0']['ess_net_metering_overridden'], message="True", retain=True)
 
-        STATE.set(key='ac_power_setpoint', value=f"{watts}")
-        publish.single(TopicsWritable['system0']['ac_power_setpoint'], payload=_msg, qos=1, retain=True, hostname=cerboGxEndpoint, port=1883)
+        publish.single(TopicsWritable['system0']['ac_power_setpoint'],
+                       payload=f'{{"value": {watts}}}', qos=1, retain=True,
+                       hostname=cerboGxEndpoint, port=1883)
+        STATE.set(key='ac_power_setpoint', value=str(watts))
 
         if not silent:
-            logging.info(f"Victron Integration: Set AC Power Set Point to: {watts} watts")
+            logging.info("Victron Integration: Set AC Power Set Point to: %s watts", watts)
+
 
 def limit_grid_feed_in(enabled: bool, watts: int = 0):
     """Toggle the Victron "Limit system feed-in" ESS setting (MaxFeedInPower).

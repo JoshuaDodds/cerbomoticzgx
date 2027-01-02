@@ -9,7 +9,7 @@ from datetime import datetime as RealDatetime, timedelta, timezone
 class datetime(RealDatetime):
     @classmethod
     def now(cls, tz=None):
-        value = cls(2030, 1, 1, 12, tzinfo=timezone.utc)
+        value = cls(2026, 1, 1, 12, tzinfo=timezone.utc)
         return value.astimezone(tz) if tz else value.replace(tzinfo=None)
 
 

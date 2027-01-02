@@ -92,6 +92,7 @@ def _invariant_errors(result, engine):
             errors.append(f"battery power limit exceeded at {step['time']}")
             break
         expected_grid = float(step.get("load") or 0.0) - float(step.get("pv") or 0.0)
+        expected_grid += float(step.get("pv_curtailed_kwh") or 0.0)
         expected_grid += (
             dc_change / engine.charge_efficiency
             if dc_change >= 0 else dc_change * engine.discharge_efficiency

@@ -404,6 +404,9 @@ def _forward_grid_econ(slot, *, fraction: float = 1.0):
     """Projected grid economics ``(import_kwh, import_cost, export_kwh, export_rev)``
     for an unsettled slot, matched to what will actually settle at the meter.
 
+    An export with an unknown price retains its energy forecast and returns None
+    for revenue.
+
     A commanded import (BUY / RETAIN) or a SELL battery discharge crosses the meter
     as planned. But an IDLE slot's PV surplus only reaches the grid when the battery
     is full; below that the neutral setpoint stores it in the battery — raising SoC
@@ -418,7 +421,6 @@ def _forward_grid_econ(slot, *, fraction: float = 1.0):
     try:
         g = float(slot.get("grid_energy", 0.0) or 0.0) * float(fraction)
         buy = float(slot.get("price", 0.0) or 0.0)
-        sell = float(slot.get("sell", buy) or buy)
     except (TypeError, ValueError):
         return 0.0, 0.0, 0.0, 0.0
     if g > 0:
@@ -427,6 +429,9 @@ def _forward_grid_econ(slot, *, fraction: float = 1.0):
         soc_end = slot.get("soc_end")
         battery_full = soc_end is not None and soc_end >= PV_SURPLUS_FULL_SOC
         if not is_idle(slot) or battery_full:
+            sell = _f(slot.get("sell"))
+            if slot.get("export_price_available") is False or sell is None or not math.isfinite(sell):
+                return 0.0, 0.0, -g, None
             return 0.0, 0.0, -g, -g * sell
     return 0.0, 0.0, 0.0, 0.0
 
@@ -617,6 +622,41 @@ def _settled_reason_code(planned_action, planned_reason_code, actual_action):
     return code or "SETTLED_ACTUAL"
 
 
+def _settled_execution(rec, planned_action, final_instruction, cycles):
+    """Explain execution where the closed interval has enough evidence."""
+    if rec.get("incomplete"):
+        return "Measurement gap", rec.get("quality_issue") or "Interval energy is unknown."
+    for authority, label, explanation in (
+        ("grid_offline", "Grid unavailable", "The controller recorded a grid outage during this interval."),
+        ("manual_override", "Manual override", "The controller recorded manual override during this interval."),
+    ):
+        if any(cycle["authority"] == authority for cycle in cycles):
+            return label, explanation
+    if planned_action and final_instruction and planned_action != final_instruction:
+        return "Plan changed", "The controller changed its instruction during this interval."
+    warning = rec.get("execution_warning")
+    if warning:
+        device_limit = next(
+            (cycle["device_discharge_block"] for cycle in reversed(cycles)
+             if cycle["device_discharge_block"]),
+            None,
+        )
+        return "Delivery shortfall", f"{warning}. {device_limit}" if device_limit else str(warning)
+    forecast = _f(rec.get("predicted_grid_kwh"))
+    imported = _f(rec.get("actual_import_kwh"))
+    soc_start = _f(rec.get("soc_start"))
+    soc_end = _f(rec.get("soc_end"))
+    if (planned_action == "BUY" and forecast is not None and forecast >= 0.25
+            and imported is not None and imported <= 0.05
+            and soc_start is not None and soc_end is not None and soc_end - soc_start <= 0.2):
+        return (
+            "Charge not observed",
+            "Grid charging was expected. The meter recorded little or no import and "
+            "battery charge did not measurably rise. The cause was not recorded.",
+        )
+    return None, None
+
+
 def _settled_slots_for_day(day, cutoff=None) -> list:
     """Read one day's settled slots from history as schedule-shaped rows.
 
@@ -640,18 +680,23 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
             continue
         timestamp = _parse_time(record.get("ts"))
         action = record.get("realized_action")
-        if timestamp is not None and action:
+        if timestamp is not None and (action or record.get("control_action")):
             cycle_actions.append({
                 "timestamp": timestamp,
-                "action": str(action).upper(),
+                "action": str(action or "").upper(),
                 "planned_action": str(record.get("control_action") or "").upper(),
                 "reason_code": record.get("reason_code"),
+                "authority": record.get("controller_authority"),
+                "device_discharge_block": record.get("device_discharge_block"),
+                "suppressed": record.get("control_suppressed") is True
+                    or record.get("controller_authority") in ("grid_offline", "manual_override"),
             })
     cycle_actions.sort(key=lambda item: item["timestamp"])
 
     def _num(v):
         try:
-            return float(v)
+            value = float(v)
+            return value if math.isfinite(value) else None
         except (TypeError, ValueError):
             return None
 
@@ -695,20 +740,18 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
         # the optimizer correctly instructed RETAIN. If a mid-slot replan
         # really changed the instruction, the last cycle inside the interval is
         # the most accurate record of that change.
-        planned_observed = [
+        interval_cycles = [
             item for item in cycle_actions
-            if start <= item["timestamp"] < end and item["planned_action"]
+            if end is not None and start <= item["timestamp"] < end
         ]
-        if planned_observed:
-            final_plan = planned_observed[-1]
+        planned_observed = [item for item in interval_cycles if item["planned_action"]]
+        final_plan = planned_observed[-1] if planned_observed else None
+        if final_plan:
             if not planned_action:
                 planned_action = final_plan["planned_action"]
             planned_reason_code = planned_reason_code or final_plan["reason_code"]
 
-        actual_action = (
-            planned_observed[-1]["planned_action"]
-            if planned_observed else planned_action
-        )
+        actual_action = final_plan["planned_action"] if final_plan else planned_action
         actual_action_quality = (
             "controller_instruction" if actual_action else "unavailable"
         )
@@ -722,10 +765,7 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
                 actual_action = normalized_action
                 actual_action_quality = "endpoint_observation"
         if not actual_action and end is not None:
-            observed = [
-                item for item in cycle_actions
-                if start <= item["timestamp"] < end
-            ]
+            observed = [item for item in interval_cycles if item["action"]]
             if observed:
                 actual_action = observed[-1]["action"]
                 actual_action_quality = "cycle_observation"
@@ -737,12 +777,19 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
         reason_code = _settled_reason_code(
             planned_action, planned_reason_code, actual_action
         )
+        final_instruction = (
+            final_plan["planned_action"]
+            if final_plan and not final_plan["suppressed"] else None
+        )
+        if final_instruction and planned_action != final_instruction:
+            reason = planned_reason or "The controller revised the plan during the interval."
+            reason_code = f"{planned_reason_code or planned_action} → CONTROLLER_{final_instruction}"
 
         imp_f = _num(rec.get("actual_import_kwh"))
         exp_f = _num(rec.get("actual_export_kwh"))
         grid = None
-        if imp_f is not None or exp_f is not None:
-            grid = (imp_f or 0.0) - (exp_f or 0.0)
+        if imp_f is not None and exp_f is not None:
+            grid = imp_f - exp_f
 
         load_val = _num(rec.get("actual_load_kwh"))     # stored from today on
         if load_val is None:
@@ -814,20 +861,32 @@ def _settled_slots_for_day(day, cutoff=None) -> list:
             actual_action = 'UNKNOWN'
             reason = issue
             reason_code = 'MEASUREMENT_GAP'
+            actual_action_quality = "unavailable"
             grid = load_val = ev_kwh = ev_avg_kw = None
             ev_attribution = {}
+        execution_status, execution_detail = _settled_execution(
+            rec, planned_action, final_instruction, interval_cycles
+        )
+        buy_price = _num(rec.get("price_buy"))
+        sell_price = _num(rec.get("price_sell"))
         slots.append({
             "time": start.isoformat(),
             "settled": True,
             "closed_at": rec.get("slot_end"),
             "control_action": actual_action,
             "planned_control_action": planned_action or None,
+            "final_controller_action": final_instruction,
+            "planned_reason": planned_reason,
+            "planned_grid_kwh": _num(rec.get("predicted_grid_kwh")),
+            "planned_net_eur": _num(rec.get("predicted_net_eur")),
+            "execution_status": execution_status,
+            "execution_detail": issue or execution_detail,
             "actual_action_quality": actual_action_quality,
             "reason": reason,
             "reason_code": reason_code,
             "grid_energy": grid,
-            "price": _num(rec.get("price_buy")) or 0.0,
-            "sell": _num(rec.get("price_sell")) or _num(rec.get("price_buy")) or 0.0,
+            "price": buy_price,
+            "sell": sell_price,
             "pv": _num(rec.get("actual_pv_kwh")),
             "load": load_val,
             "soc_start": _num(rec.get("soc_start")),
@@ -921,6 +980,9 @@ def group_by_hour(schedule: list) -> list:
                 "slots": [],
                 "import_kwh": 0.0, "export_kwh": 0.0,
                 "import_cost": 0.0, "export_rev": 0.0,
+                "export_price_missing": False,
+                "meter_energy_missing": False,
+                "meter_cost_missing": False,
                 "grid_kwh": 0.0, "production_kwh": 0.0, "consumption_kwh": 0.0,
                 "prices": [],
                 "mode_counts": {},
@@ -939,7 +1001,6 @@ def group_by_hour(schedule: list) -> list:
         h = hours[key]
         g = slot.get("grid_energy", 0.0) or 0.0
         buy = slot.get("price", 0.0) or 0.0
-        sell = slot.get("sell", buy) or buy
         # Physical energy balance per hour (signed grid: + import / − export).
         h["grid_kwh"] += g
         h["production_kwh"] += slot.get("pv", 0.0) or 0.0
@@ -965,6 +1026,8 @@ def group_by_hour(schedule: list) -> list:
             exp = slot.get("actual_export_kwh")
             imp_cost = slot.get("actual_cost")
             exp_rev = slot.get("actual_reward")
+            h["meter_energy_missing"] |= imp is None or exp is None
+            h["meter_cost_missing"] |= imp_cost is None or exp_rev is None
             if imp is not None:
                 h["import_kwh"] += imp
             if imp_cost is not None:
@@ -982,7 +1045,10 @@ def group_by_hour(schedule: list) -> list:
             h["import_kwh"] += f_imp_kwh
             h["import_cost"] += f_imp_cost
             h["export_kwh"] += f_exp_kwh
-            h["export_rev"] += f_exp_rev
+            if f_exp_rev is None:
+                h["export_price_missing"] = True
+            else:
+                h["export_rev"] += f_exp_rev
         h["prices"].append(buy)
         act = (slot.get("control_action") or "").upper()
         h["mode_counts"][act] = h["mode_counts"].get(act, 0) + 1
@@ -996,6 +1062,8 @@ def group_by_hour(schedule: list) -> list:
         dominant = max(modes, key=modes.get) if modes else ""
         ev_supplies = h["ev_supply_counts"]
         ev_supply = max(ev_supplies, key=ev_supplies.get) if ev_supplies else None
+        energy_missing = h["meter_energy_missing"]
+        cost_missing = h["meter_cost_missing"] or h["export_price_missing"]
         result.append({
             "key": h["key"],
             "label": h["label"],
@@ -1005,9 +1073,9 @@ def group_by_hour(schedule: list) -> list:
             "mixed": len(modes) > 1,
             "actions": sorted(modes.keys()),
             "avg_price": sum(h["prices"]) / n,
-            "import_kwh": round(h["import_kwh"], 2),
-            "export_kwh": round(h["export_kwh"], 2),
-            "grid_kwh": round(h["grid_kwh"], 2),
+            "import_kwh": None if energy_missing else round(h["import_kwh"], 2),
+            "export_kwh": None if energy_missing else round(h["export_kwh"], 2),
+            "grid_kwh": None if energy_missing else round(h["grid_kwh"], 2),
             "production_kwh": round(h["production_kwh"], 2),
             "consumption_kwh": round(h["consumption_kwh"], 2),
             "planned_ev_kwh": round(h["planned_ev_kwh"], 2),
@@ -1020,8 +1088,9 @@ def group_by_hour(schedule: list) -> list:
             "actual_ev_grid_kwh": round(h["actual_ev_grid_kwh"], 3),
             "actual_ev_non_grid_kwh": round(h["actual_ev_non_grid_kwh"], 3),
             "actual_ev_grid_cost_eur": round(h["actual_ev_grid_cost_eur"], 4),
-            "net_kwh": round(h["import_kwh"] - h["export_kwh"], 2),
-            "net_cost": round(h["import_cost"] - h["export_rev"], 3),
+            "net_kwh": None if energy_missing else round(h["import_kwh"] - h["export_kwh"], 2),
+            "net_cost": None if cost_missing else round(h["import_cost"] - h["export_rev"], 3),
+            "export_price_missing": h["export_price_missing"],
             "soc_start": h["slots"][0].get("soc_start"),
             "soc_end": h["slots"][-1].get("soc_end"),
             "slots": h["slots"],
@@ -1064,7 +1133,8 @@ def day_summary(
         if d not in days:
             days[d] = {"date": d, "label": dt.strftime("%a %d %b"),
                        "import_kwh": 0.0, "import_cost": 0.0,
-                       "export_kwh": 0.0, "export_rev": 0.0}
+                       "export_kwh": 0.0, "export_rev": 0.0,
+                       "export_price_missing": False}
             order.append(d)
         # Project the grid flow that will actually settle. IDLE PV-surplus into a
         # non-full battery charges it (SoC up / cost basis down, no grid revenue)
@@ -1075,7 +1145,10 @@ def day_summary(
         days[d]["import_kwh"] += f_imp_kwh
         days[d]["import_cost"] += f_imp_cost
         days[d]["export_kwh"] += f_exp_kwh
-        days[d]["export_rev"] += f_exp_rev
+        if f_exp_rev is None:
+            days[d]["export_price_missing"] = True
+        else:
+            days[d]["export_rev"] += f_exp_rev
 
     today = (as_of.date() if as_of is not None else datetime.now().date()).isoformat()
     forecast_days = set(days)
@@ -1091,6 +1164,9 @@ def day_summary(
     for d in order:
         row = days[d]
         forecast = {k: round(row[k], 3) for k in _keys}
+        export_price_missing = row.get("export_price_missing", False)
+        if export_price_missing:
+            forecast["export_rev"] = None
         actual = None
         if d == today and today_actuals:
             # Actuals are realised grid flows only (no projected-idle bucket).
@@ -1103,15 +1179,17 @@ def day_summary(
         combined = dict(forecast)
         if actual:
             for k in combined:
-                combined[k] = round(combined[k] + actual.get(k, 0.0), 3)
+                if combined[k] is not None:
+                    combined[k] = round(combined[k] + actual.get(k, 0.0), 3)
         rows.append({
             "date": d, "label": row["label"], "is_today": d == today,
             "forecast_available": d in forecast_days,
+            "export_price_missing": export_price_missing,
             "forecast": forecast, "actual": actual, "combined": combined,
             # Running net = all projected + settled grid flows (import cost − export
             # revenue). IDLE self-consumption / PV-surplus is now included so the
             # projection is complete and converges to the settled day total.
-            "net": round(combined["import_cost"] - combined["export_rev"], 3),
+            "net": None if export_price_missing else round(combined["import_cost"] - combined["export_rev"], 3),
         })
 
     return {
@@ -1137,6 +1215,11 @@ def get_plan() -> dict:
     schedule = raw.get("schedule", [])
     projection_as_of = datetime.now().astimezone()
     forecast_start = schedule[0].get("time") if schedule else None
+    current = dict(raw.get("current") or {})
+    price_start = _parse_time(forecast_start)
+    if price_start is not None:
+        duration = _f(raw.get("slot_duration_h")) or 0.25
+        current["price_valid_until"] = (price_start + timedelta(hours=duration)).isoformat()
     timeline_schedule = settled_slots_for_today(forecast_start) + schedule
     return {
         "available": True,
@@ -1155,7 +1238,7 @@ def get_plan() -> dict:
         "pv_tomorrow_wh": raw.get("pv_tomorrow_wh"),
         "price_points": raw.get("price_points"),
         "slot_duration_h": raw.get("slot_duration_h"),
-        "current": raw.get("current", {}),
+        "current": current,
         "winter_policy": raw.get("winter_policy"),
         "adaptive_policy": raw.get("adaptive_policy"),
         "active_strategy": raw.get("active_strategy"),

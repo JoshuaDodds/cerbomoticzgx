@@ -1087,3 +1087,24 @@ def test_replan_five_minutes_into_active_quarter_preserves_continuity():
     assert first["start"] == boundary.isoformat()
     assert first["end"] == second["start"] == (boundary + timedelta(minutes=15)).isoformat()
     assert first["energy_kwh"] == pytest.approx(14.301 * 597 / 3600, abs=1e-6)
+
+
+def test_solar_with_missing_export_price_is_tentative_even_with_known_import():
+    from lib.ev_smart_charge import _slot_cost
+
+    slot = dict(pv_surplus_kwh=1.0, pv_opportunity_cost=None,
+                grid_price=0.10, provisional_price=0.25)
+    result = _slot_cost(slot, 1.0)
+    assert result["tentative"]
+    assert result["estimated_cost"] is None
+    assert _slot_cost(dict(slot, pv_opportunity_cost=0.0), 1.0)["estimated_cost"] == 0
+
+
+def test_solar_above_site_export_capacity_has_zero_marginal_cost():
+    from lib.ev_smart_charge import _slot_cost
+
+    slot = dict(pv_surplus_kwh=1.5, pv_curtailed_kwh=0.5,
+                pv_opportunity_cost=0.08, grid_price=0.30, provisional_price=0.20)
+    assert _slot_cost(slot, 0.4)["estimated_cost"] == 0
+    assert _slot_cost(slot, 1.0)["estimated_cost"] == pytest.approx(0.04)
+    assert _slot_cost(dict(slot, pv_opportunity_cost=None), 0.5)["estimated_cost"] == 0

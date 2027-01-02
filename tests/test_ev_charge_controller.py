@@ -3838,6 +3838,68 @@ def test_distinct_later_block_can_resume_after_our_gui_stop_suppression(
     assert "start" in tesla.calls
 
 
+def _tick_for(charger, start, *, seconds):
+    """Run the controller at its normal 30-second cadence, including both endpoints."""
+    for offset in range(0, seconds + 1, 30):
+        charger._control_charging(now=start + timedelta(seconds=offset))
+
+
+def _reminder_charger(monkeypatch, tmp_path, now):
+    _smart_settings(
+        monkeypatch,
+        EV_PLUG_REMINDER_ENABLED="True",
+        EV_SMART_CHARGE_CONTROLLER_STATE_PATH=str(tmp_path / "controller-state.json"),
+    )
+    plan = _smart_plan(now)
+    plan["plug_in_by"] = (now + timedelta(minutes=5)).isoformat()
+    state = FakeState({"tesla_is_plugged": "False"})
+    c = _charger(monkeypatch, FakeTesla(is_plugged=False), state=state,
+                 surplus_amps=0, charging_amps=0)
+    c._smart_plan = plan
+    _run_reminder_threads_inline(monkeypatch)
+    notifications = []
+    monkeypatch.setattr(ecc, "pushover_notification",
+                        lambda *args, **kwargs: notifications.append(args))
+    return c, state, notifications
+
+
+def test_plug_reminder_ignores_brief_disconnect_during_evcs_pause(monkeypatch, tmp_path):
+    """27 December 2026: a seconds-long Disconnected blip sent a reminder mid-charge."""
+    now = datetime.now(timezone.utc)
+    c, state, notifications = _reminder_charger(monkeypatch, tmp_path, now)
+
+    for offset in range(0, 601, 30):
+        # Repeated single-sample blips must not add up to a confirmed unplug.
+        state["tesla_is_plugged"] = "False" if offset % 120 == 0 else "True"
+        c._control_charging(now=now + timedelta(seconds=offset))
+
+    assert notifications == []
+
+
+def test_plug_reminder_never_sends_while_charger_delivers(monkeypatch, tmp_path):
+    now = datetime.now(timezone.utc)
+    c, _state, notifications = _reminder_charger(monkeypatch, tmp_path, now)
+    monkeypatch.setattr(c, "_local_charger_draw", lambda: True)
+    smart = c._smart_plan_context(now=now)
+
+    for offset in range(0, 601, 30):
+        c._maybe_send_plug_reminder({**smart, "now": now + timedelta(seconds=offset)})
+
+    assert notifications == []
+
+
+def test_plug_reminder_observation_gap_restarts_confirmation(monkeypatch, tmp_path):
+    now = datetime.now(timezone.utc)
+    c, _state, notifications = _reminder_charger(monkeypatch, tmp_path, now)
+
+    c._control_charging(now=now)
+    c._control_charging(now=now + timedelta(minutes=4))
+    assert notifications == []
+
+    _tick_for(c, now + timedelta(minutes=4, seconds=30), seconds=150)
+    assert len(notifications) == 1
+
+
 def test_unplugged_job_sends_one_durable_noncritical_reminder(monkeypatch, tmp_path):
     state_path = tmp_path / "controller-state.json"
     _smart_settings(
@@ -3861,10 +3923,13 @@ def test_unplugged_job_sends_one_durable_noncritical_reminder(monkeypatch, tmp_p
     monkeypatch.setattr(ecc, "pushover_notification",
                         lambda *args, **kwargs: notifications.append((args, kwargs)))
 
-    first._control_charging(now=now)
+    _tick_for(first, now, seconds=150)
+    assert notifications == []
+    first._control_charging(now=now + timedelta(seconds=180))
+    assert len(notifications) == 1
 
     # Simulate a controller/service restart: durable claim suppresses the duplicate.
-    second._control_charging(now=now + timedelta(minutes=1))
+    _tick_for(second, now + timedelta(seconds=210), seconds=240)
 
     assert len(notifications) == 1
     assert len(workers) == 1 and workers[0].daemon is True
@@ -3909,12 +3974,17 @@ def test_plug_reminder_failure_never_escapes_into_control(monkeypatch, tmp_path)
     c = _charger(monkeypatch, tesla, state=state, surplus_amps=0, charging_amps=0)
     c._smart_plan = plan
     _run_reminder_threads_inline(monkeypatch)
-    monkeypatch.setattr(
-        ecc, "pushover_notification",
-        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("pushover offline")),
-    )
+    attempts = []
 
-    assert c._control_charging(now=now) is False
+    def fail(*args, **kwargs):
+        attempts.append(args)
+        raise RuntimeError("pushover offline")
+
+    monkeypatch.setattr(ecc, "pushover_notification", fail)
+
+    _tick_for(c, now, seconds=150)
+    assert c._control_charging(now=now + timedelta(seconds=180)) is False
+    assert len(attempts) == 1
     assert tesla.calls == []
 
 

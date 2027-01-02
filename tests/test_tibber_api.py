@@ -92,7 +92,7 @@ def _load_tibber_api(monkeypatch, tmp_path):
 
 
 def _points(start=None, count=4, step_min=15, price=0.20):
-    base = start or (datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=15))
+    base = start or (datetime.now(timezone.utc).replace(second=0, microsecond=0))
     return [
         {
             "start": (base + timedelta(minutes=step_min * i)).isoformat(),
@@ -148,7 +148,7 @@ def test_quarter_hour_fetch_retries_and_caches(monkeypatch, tmp_path):
     result = module.get_all_price_points()
 
     assert calls["count"] == 2
-    assert result == points
+    assert result == [dict(p, resolution="QUARTER_HOURLY") for p in points]
     assert cache_path.with_name("prices_QUARTER_HOURLY.json").exists()
 
 
@@ -167,7 +167,7 @@ def test_quarter_hour_failure_uses_cached_prices_before_hourly(monkeypatch, tmp_
     result = module.get_all_price_points()
 
     assert calls == ["QUARTER_HOURLY"]
-    assert result == cached
+    assert result == [dict(p, resolution="QUARTER_HOURLY") for p in cached]
 
 
 def test_stale_quarter_hour_cache_falls_back_to_hourly(monkeypatch, tmp_path):
@@ -194,7 +194,8 @@ def test_stale_quarter_hour_cache_falls_back_to_hourly(monkeypatch, tmp_path):
 
 def test_after_publish_today_only_quarter_hour_tries_hourly_tomorrow(monkeypatch, tmp_path):
     module, _cache_path = _load_tibber_api(monkeypatch, tmp_path)
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = datetime(2026, 12, 29, tzinfo=timezone.utc)
+    monkeypatch.setattr(module, "_local_now", lambda: today_start + timedelta(hours=14))
     tomorrow_start = today_start + timedelta(days=1)
     today_only = _points(start=today_start, count=96, step_min=15, price=0.20)
     tomorrow = _points(start=tomorrow_start, count=24, step_min=60, price=0.30)
@@ -370,6 +371,64 @@ def test_live_feed_discards_old_provider_samples_before_publishing(monkeypatch, 
     assert home._callbacks['live_measurement'] == []
 
 
+def test_live_feed_recovers_from_disconnect_without_republishing_older_counters(monkeypatch, tmp_path):
+    import asyncio
+
+    import pytest
+
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    counters = []
+    closes = []
+    stamp = datetime.now(timezone.utc)
+
+    def publish(topic, **kwargs):
+        if topic == "Tibber/home/energy/day/imported":
+            counters.append(float(json.loads(kwargs["payload"])["value"]))
+
+    def sample(seconds, imported):
+        return types.SimpleNamespace(
+            timestamp=(stamp + timedelta(seconds=seconds)).isoformat(),
+            accumulated_consumption=imported, accumulated_cost=18,
+            accumulated_production=0, accumulated_reward=0, currency="EUR",
+            power_factor=1, average_power=1000, max_power=1000, max_power_production=0,
+        )
+
+    monkeypatch.setattr(module.client, "publish", publish)
+    monkeypatch.setattr(module, "domoticz_update", lambda *args: None)
+
+    class Home:
+        def __init__(self):
+            self.tibber_client = types.SimpleNamespace(user_agent=None)
+            self._callbacks = {"live_measurement": []}
+
+        def event(self, name):
+            def register(callback):
+                self._callbacks[name].append(callback)
+                return callback
+            return register
+
+        async def start_websocket_loop(self, **kwargs):
+            callback, = self._callbacks["live_measurement"]
+            if not closes:
+                await callback(sample(0, 50))
+                raise TimeoutError("simulated Tibber disconnect")
+            await callback(sample(-5, 49.9))
+            await callback(sample(0, 50))
+            await callback(sample(5, 50.1))
+
+        async def close_websocket_connection(self):
+            closes.append(True)
+
+    home = Home()
+    with pytest.raises(TimeoutError, match="simulated Tibber disconnect"):
+        asyncio.run(module.live_measurements(home))
+    assert home._callbacks["live_measurement"] == []
+    asyncio.run(module.live_measurements(home))
+    assert home._callbacks["live_measurement"] == []
+    assert closes == [True, True]
+    assert counters == [50, 50.1]
+
+
 def test_close_compatibility_uses_client_api_and_is_idempotent(monkeypatch, tmp_path):
     import asyncio
     module, _ = _load_tibber_api(monkeypatch, tmp_path)
@@ -391,3 +450,40 @@ def test_close_compatibility_uses_client_api_and_is_idempotent(monkeypatch, tmp_
     asyncio.run(home.close_websocket_connection())
     assert closed == [True]
     assert home._websocket_client is None
+
+
+def test_december_refresh_preserves_january_quarters_in_memory_and_on_disk(monkeypatch, tmp_path):
+    module, _ = _load_tibber_api(monkeypatch, tmp_path)
+    cet = timezone(timedelta(hours=1))
+    start = datetime(2026, 12, 31, tzinfo=cet)
+    monkeypatch.setattr(module, "_local_now", lambda: start + timedelta(hours=14))
+    resolution = "QUARTER_HOURLY"
+    both_days = [dict(p, resolution=resolution, energy=-0.02)
+                 for p in _points(start, count=192)]
+    today = [dict(p, total=0.25, energy=0.0) for p in both_days[:96]]
+    # The same delivery instant can arrive with a different offset.
+    today[0]["start"] = start.astimezone(timezone.utc).isoformat()
+    replies = iter([both_days, today, today])
+
+    def fetch(requested):
+        assert requested == resolution
+        return next(replies)
+
+    monkeypatch.setattr(module, "_fetch_price_points_graphql_once", fetch)
+
+    assert module.get_all_price_points() == both_days
+    expected = today + both_days[96:]
+    assert module.get_all_price_points() == expected
+    module._PRICE_CACHE.clear()
+    assert module.get_all_price_points() == expected
+    module._PRICE_CACHE.clear()
+    assert module._cached_price_points(resolution) == expected
+
+    # After midnight, keep January 1 while adding January 2. Drop December 31.
+    monkeypatch.setattr(module, "_local_now", lambda: start + timedelta(days=1, hours=14))
+    jan2 = _points(start + timedelta(days=2), count=96)
+    monkeypatch.setattr(module, "_fetch_price_points_graphql_once", lambda _: jan2)
+    result = module.get_all_price_points()
+    assert len(result) == 192
+    assert result[:96] == both_days[96:]
+    assert result[-1]["start"] == jan2[-1]["start"]

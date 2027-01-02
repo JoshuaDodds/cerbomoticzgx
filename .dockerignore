@@ -8,3 +8,19 @@ cache.json
 prices.png
 homeconnect_oauth_token.json
 tibber.db
+
+# Never bake credentials, private data or local state into the public image
+.env.*
+!.env.example
+.secrets.*
+secrets/
+data/
+.claude/
+.git/
+**/*.pem
+**/*.key
+**/__pycache__/
+.pytest_cache/
+.coverage
+.venv/
+venv/
